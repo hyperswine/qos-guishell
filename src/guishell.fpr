@@ -7,8 +7,8 @@
 
 QS = use "mods/qsys".
 GX = use "mods/graphics".
-EP = use "mods/ep#d65056c9d7dc9c18".
-EC = use "mods/epclient#e843297bdf07a846".
+EP = use "mods/ep#f60b705f3264304d".
+EC = use "mods/epclient#1ef566879a5f1f1c".
 AK = use "mods/appkit".
 S2 = use "mods/scene2d".
 ST = use "mods/scrolltext".
