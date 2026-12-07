@@ -485,14 +485,14 @@ appTree m = case m.inner of
 # The native service is only a source of facts. This persistent adapter owns
 # position/buttons and translates them into the existing driver's event wire.
 input graphics w h me = _ = Sys.loop (SI.init w h) (inputStep graphics me); Unit.
-inputStep graphics me state =
-  (from, MV.Poll _) = receive me;
-  case MV.svcCallRes me graphics (MV.Poll 0) of
-    Err why -> (False, state)
-  | Ok (kind, a, b) ->
-      (event, next) = SI.adapt kind a b state;
-      _ = send from event;
-      (True, next).
+inputStep graphics me state = case receive me of
+    (from, MV.Poll _) -> (case MV.svcCallRes me graphics (MV.Poll 0) of
+        Err why -> (False, state)
+      | Ok (kind, a, b) ->
+          (event, next) = SI.adapt kind a b state;
+          _ = send from event;
+          (True, next))
+  | other -> error "guishell input: expected a Poll request".
 
 main : unsafe _ .
 main = run "qos-shell".
