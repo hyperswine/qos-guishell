@@ -2,7 +2,7 @@
 
 #: host gl
 
-unsafe program.
+unsafe extbase.
 
 Shell = use "guishell".
 

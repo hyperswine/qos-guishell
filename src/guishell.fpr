@@ -4,6 +4,7 @@
 # Functions marked `unsafe` below call into the SDK's unsafe modules (qsys,
 # files, pane jobs, app sessions) or reach keyCode/activate, which call each
 # other; the rest of the module is checked safe.
+profile extbase.
 
 QS = use "mods/qsys".
 GX = use "mods/graphics".
