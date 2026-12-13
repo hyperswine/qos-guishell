@@ -8,8 +8,8 @@ profile extbase.
 
 QS = use "mods/qsys".
 GX = use "mods/graphics".
-EP = use "mods/ep#b3:dc884c05ba99378bd50c8f95aa6a5448".
-EC = use "mods/epclient#b3:715407ef0375e588ab1d1b4dbfbc8c56".
+EP = use "mods/ep#b3:01d3e211d8f1afa6001aa287264cea51".
+EC = use "mods/epclient#b3:45ce275e9f8c9229a8e6d192724445ea".
 AK = use "mods/appkit".
 S2 = use "mods/scene2d".
 ST = use "mods/scrolltext".
@@ -21,8 +21,9 @@ XP = use "mods/editorpolicy".
 AW = use "mods/appwire".
 L = use "mods/shelllayout".
 SI = use "mods/shellinput".
-FS = use "std/fs#b3:42e130cde05df568c5ac3251f035b129".
-AC = use "std/actor#b3:73500e8034eb79a75a74a6f5acaca336".
+FS = use "std/fs#b3:106c058901611b2a7714255a8d119d56".
+AC = use "std/actor#b3:1588dbe73147c053430de5e049a7e715".
+T = use "std/typedactor#b3:ac75a630c9a62d924a0fa4cd973a1311".
 MV = use "std/mvu".
 Plug = use "mods/plug".
 List = use "std/list".
@@ -81,9 +82,7 @@ readUrl me ns url = case AC.deadlineAfter serviceBudgetMs of
         | Err why -> Err why.
 
 fileApps : unsafe _ -> _ -> _ .
-fileApps me ns =
-  if ns == 0 then Nil
-  else case readUrl me ns "/apps/" of
+fileApps me ns = case readUrl me ns "/apps/" of
       Err why -> _ = Sys.logAt 1 "shell: /apps unavailable ({why})"; Nil
     | Ok listing -> fileTiles (AK.lines listing).
 fileTiles : (urls : List String | measure urls) -> _ .
@@ -131,9 +130,9 @@ launchFile me env m = if m.launch == "" then m else
 
 # Legacy disks (before 2026-11-27) list their apps in the apps/index record.
 installed : _ -> _ -> _ -> _ .
-installed me st apps =
-  if st == 0 then Nil
-  else case FS.readLatest me st "apps/index" of
+installed me store apps = case store of
+    None -> Nil
+  | Some st -> case FS.readLatest me st "apps/index" of
       Err why -> _ = Sys.logAt (if FS.missing why then 1 else 2) "shell: app index unavailable ({why})"; Nil
     | Ok s -> diskTiles (AK.lines s) apps.
 
@@ -485,15 +484,16 @@ appTree m = case m.inner of
 
 # The native service is only a source of facts. This persistent adapter owns
 # position/buttons and translates them into the existing driver's event wire.
-input graphics w h me = _ = Sys.loop (SI.init w h) (inputStep graphics me); Unit.
-inputStep graphics me state = case receive me of
-    (from, MV.Poll _) -> (case MV.svcCallRes me graphics (MV.Poll 0) of
-        Err why -> (False, state)
+input : Actor (MV.Rv st vs) -> Int -> Int -> Self (MV.Rv st vs) -> Unit .
+input graphics w h self = _ = Sys.loop (SI.init w h) (inputStep graphics self); Unit.
+inputStep graphics self state = case T.take self of
+    MV.Poll to -> (case T.call (T.me self) graphics MV.Poll of
+        Err why -> _ = T.unanswered to; (False, state)
       | Ok (kind, a, b) ->
           (event, next) = SI.adapt kind a b state;
-          _ = send from event;
+          _ = T.reply to event;
           (True, next))
-  | other -> error "guishell input: expected a Poll request".
+  | other -> _ = T.unanswered other; error "guishell input: expected a Poll request".
 
 main : unsafe _ .
 main = run "qos-shell".
@@ -509,7 +509,7 @@ runWindow tag upd requestedW requestedH = runProgram tag (MV.MApp init upd stati
 # shell still owns the same boot, ports, deadlines and shutdown sequence.
 runProgram : unsafe _ -> _ -> _ -> _ -> _ .
 runProgram tag app requestedW requestedH =
-  me = myself 0;
+  me = myself Unit;
   (q, lifecycle) = QS.bootManagedSized me requestedW requestedH;
   QS.Qsys ns st vfs log apps = q;
   tiles = cat shortcuts (cat (fileApps me ns) (installed me st apps));
@@ -521,11 +521,11 @@ runProgram tag app requestedW requestedH =
 runAttached : unsafe _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ .
 runAttached me app q lifecycle tiles mt attached =
   (graphics, ep) = EC.owner attached;
-  calls = spawn (AC.session me);
+  calls = T.openSession me;
   dimsResult = case AC.deadlineAfter serviceBudgetMs of
       Err why -> Err why
-    | Ok deadline -> AC.sessionCallUntil deadline me calls graphics (fn ret -> (ret, MV.Dims 0));
-  _ = kill calls;
+    | Ok deadline -> T.callVia calls deadline me (GX.frames graphics) MV.Dims;
+  _ = T.closeSession calls;
   case dimsResult of
       Err why -> finishSession me lifecycle ep (Err "shell dimensions: {why}")
     | Ok dims -> runSized me app q lifecycle tiles mt ep dims.
@@ -535,14 +535,15 @@ runSized me program q lifecycle tiles mt session dims =
   (graphics, ep) = EC.owner session;
   (w, hh) = dims;
   layout = L.layout w hh;
-  inp = spawn (input graphics w hh);
+  frames = GX.frames graphics;
+  inp = spawn (input frames w hh);
   _ = print "shell: Main Profile ready ({count tiles} shortcuts, {L.pages (L.layout w hh) (count tiles)} pages)";
   port = spawn MV.port;
   jobs = spawn (PJ.owner ns port serviceBudgetMs);
   (policies, policyEndpoint) = CP.start me ns;
   (editorPolicies, editorPolicyEndpoint) = XP.start me ns;
-  sessions = spawn (AP.runWithPolicies policies me ns st w layout.footer);
-  cfg = {env = (q, tiles, mt, jobs, sessions), mt = mt, tick = 333330, input = inp, render = graphics};
+  sessions = spawn (AP.runWithPolicies (Some policies) me (Some ns) st w layout.footer);
+  cfg = {env = (q, tiles, mt, jobs, sessions), mt = mt, tick = 333330, input = Some inp, render = frames};
   app = withPort port program;
   _ = QS.ready lifecycle;
   result = MV.runRetainedResultWithin serviceBudgetMs me cfg app;
