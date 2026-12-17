@@ -8,8 +8,8 @@ profile extbase.
 
 QS = use "mods/qsys".
 GX = use "mods/graphics".
-EP = use "mods/ep#b3:01d3e211d8f1afa6001aa287264cea51".
-EC = use "mods/epclient#b3:45ce275e9f8c9229a8e6d192724445ea".
+EP = use "mods/ep#b3:a1cfd5a58d8678312695235cbfda58b8".
+EC = use "mods/epclient#b3:df1dadff7d4b1d25ceccbcabccebae13".
 AK = use "mods/appkit".
 S2 = use "mods/scene2d".
 ST = use "mods/scrolltext".
@@ -21,9 +21,9 @@ XP = use "mods/editorpolicy".
 AW = use "mods/appwire".
 L = use "mods/shelllayout".
 SI = use "mods/shellinput".
-FS = use "std/fs#b3:106c058901611b2a7714255a8d119d56".
+FS = use "std/fs#b3:295234b203d0d52302ec81ce867bbca0".
 AC = use "std/actor#b3:1588dbe73147c053430de5e049a7e715".
-T = use "std/typedactor#b3:ac75a630c9a62d924a0fa4cd973a1311".
+T = use "std/typedactor#b3:b8e351f5ef2258e73c33d6f0dd6c242c".
 MV = use "std/gameframe".
 Plug = use "mods/plug".
 List = use "std/list".
@@ -59,12 +59,12 @@ shortcuts = [Tile "clock" "Clock" "A moment of calm" (0 - 1),
 # title is the file name. The image is attached when the tile is first
 # opened (fileTable marks a tile not attached yet), like exec of a file.
 fileTable = 0 - 200.
-appUrl url = n = strlen url;
-  if n > 9 and EP.startsWith "/apps/" url and substr url (n - 3) 3 == ".qa" and not (hasSlash url 6 (n - 3)) then substr url 6 (n - 9) else "".
+appUrl url = n = String.len url;
+  if n > 9 and EP.startsWith "/apps/" url and String.sub url (n - 3) 3 == ".qa" and not (hasSlash url 6 (n - 3)) then String.sub url 6 (n - 9) else "".
 hasSlash : String -> (i : Int) -> (n : Int | measure (n - i)) -> Bool .
 hasSlash s i n =
   if i >= n then False
-  else if charAt s i == 47 then True
+  else if String.at s i == 47 then True
   else hasSlash s (i + 1) n.
 
 # One url's bytes through the namespace (open, read, close) under one deadline.
@@ -405,7 +405,7 @@ tile ts m n =
        Bg (if focused or m.hover == L.Tile n then (130, 210, 320) else (65, 98, 155))]
     [Box [Row, Gap (L.px l 13), Mid]
       [Box [W (L.px l 56), H (L.px l 56), Round (L.px l 16), Bg (color n), Center, Mid]
-        [text (substr title 0 1) ink (L.px l 28)], label l title ink 21 (L.max 1 (l.tileW - L.px l 100))],
+        [text (String.sub title 0 1) ink (L.px l 28)], label l title ink 21 (L.max 1 (l.tileW - L.px l 100))],
      label l hint dim 13 (l.tileW - L.px l 30),
      text (if ti == 0 - 100 then ".QA REFUSED" else if ti == fileTable then "APP FILE" else if ti < 0 then "SHORTCUT" else ".QA APP") accent (L.px l 11)].
 grid ts m =
