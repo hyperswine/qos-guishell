@@ -26,6 +26,7 @@ AC = use "std/actor#b3:1588dbe73147c053430de5e049a7e715".
 T = use "std/typedactor#b3:b8e351f5ef2258e73c33d6f0dd6c242c".
 MV = use "std/gameframe".
 Plug = use "mods/plug".
+Hud = use "hud".
 List = use "std/list".
 M = use "std/math".
 
@@ -147,7 +148,7 @@ diskTile id apps = case apps of
       if id == aid then Tile id name "Onboard .qa application" ti
       else diskTile id rest.
 
-init env = {launch = "", attached = Nil, page = 0, selected = 0, active = 0, inner = AW.Frame 0 0 (Box Nil Nil) Nil "", appFailed = False, appCommands = Nil, logs = Nil, status = "Ready when you are", snap = 0, pane = PN.init, commands = Nil, layout = L.layout width height, focus = L.Tile 0, hover = L.None, inputActive = True, pointerX = 0, pointerY = 0, down = False, capture = L.None, wheel = 0, dragY = 0, dragScroll = 0, clock = "00:00", renderVersion = 0}.
+init env = {launch = "", attached = Nil, page = 0, selected = 0, active = 0, inner = AW.Frame 0 0 (Box Nil Nil) Nil "", appFailed = False, appCommands = Nil, logs = Nil, status = "Ready when you are", snap = 0, pane = PN.init, commands = Nil, layout = L.layout width height, focus = L.Tile 0, hover = L.None, inputActive = True, pointerX = 0, pointerY = 0, down = False, capture = L.None, wheel = 0, dragY = 0, dragScroll = 0, clock = "00:00", renderVersion = 0, hudMode = False, hud = Hud.init (L.layout width height), hudSessions = Nil}.
 
 staticKey m = m.renderVersion + m.snap.
 staticView vp m = 0.
@@ -166,9 +167,9 @@ update me env event m =
   (doneModel, outCmds) = if mvCmds != Nil then (next, mvCmds) else performEffects me env next;
   (reviseView m doneModel, outCmds).
 
-visualKey m = (m.page, m.selected, m.active, (if m.active > 0 then frameKey m.inner else (0, Box Nil Nil, Nil, "")),
-  m.appFailed, m.status, m.pane.phase, m.pane.rows, m.pane.metrics, m.pane.scroll,
-  m.layout, m.focus, m.hover, m.inputActive, m.clock).
+visualKey m = ((m.page, m.selected, m.active, (if m.active > 0 then frameKey m.inner else (0, Box Nil Nil, Nil, "")),
+  m.appFailed, m.status), (m.pane.phase, m.pane.rows, m.pane.metrics, m.pane.scroll,
+  m.layout, m.focus, m.hover, m.inputActive, m.clock), (m.hudMode, Hud.visualKey m.hud)).
 # Transport revisions acknowledge messages, not pixels. Dynamic slot values
 # and child status remain part of the visible key even when the tree is shared.
 frameKey (AW.Frame sid revision tree vals status) = (sid, tree, vals, status).
@@ -184,11 +185,11 @@ emitLog line m = {m | logs = cat m.logs [line]}.
 
 # Pure MVU transition: zero IO, zero IPC, zero clock reads.
 pureUpdate : unsafe _ -> _ -> _ -> _ .
-pureUpdate env (MV.EKey 16) m | m.active == 0 and m.inputActive = (m, [MV.MQuit]).
+pureUpdate env (MV.EKey 16) m | m.active == 0 and not m.hudMode and m.inputActive = (m, [MV.MQuit]).
 pureUpdate env (MV.EKey k) m = (key env k m, Nil).
 pureUpdate env (MV.EResize w h) m = (resize env w h m, Nil).
 pureUpdate env (MV.EWheel dy dx) m = (wheel env dy dx m, Nil).
-pureUpdate env MV.ETick m = (if m.active > 0 and not m.appFailed and m.inputActive then {m | appCommands = [AP.Deliver AW.Tick]} else paneUpdate PN.Tick m, Nil).
+pureUpdate env MV.ETick m = if m.hudMode then ({m | hud = Hud.onTick 100 m.hud}, Nil) else (if m.active > 0 and not m.appFailed and m.inputActive then {m | appCommands = [AP.Deliver AW.Tick]} else paneUpdate PN.Tick m, Nil).
 pureUpdate env (MV.EMsg "quit" _) m = (m, [MV.MQuit]).
 pureUpdate env (MV.EMsg tag body) m = case PJ.decode tag body of
     Err why -> (m, Nil)
@@ -212,9 +213,11 @@ performEffects me env m =
   _ = List.each (fn line -> print line) m.logs;
   launched = launchFile me env m;
   applied = appEffects me sessions launched launched.appCommands;
-  seconds = if m.active == 0 - 1 then Sys.uptimeMs Unit / 1000 else 0;
-  clock = if m.active == 0 - 1 then "{AK.pad2 (seconds / 60 % 60)}:{AK.pad2 (seconds % 60)}" else applied.clock;
-  cleared = {applied | commands = Nil, appCommands = Nil, logs = Nil, clock = clock};
+  hudDone = hudEffects me env {applied | hud = Hud.clearCmds applied.hud} applied.hud.cmds;
+  needClock = m.active == 0 - 1 or m.hudMode;
+  seconds = if needClock then Sys.uptimeMs Unit / 1000 else 0;
+  clock = if needClock then "{AK.pad2 (seconds / 60 % 60)}:{AK.pad2 (seconds % 60)}" else hudDone.clock;
+  cleared = {hudDone | commands = Nil, appCommands = Nil, logs = Nil, clock = clock};
   case PJ.run me jobs applied.commands of
       Ok u -> (cleared, Nil)
     | Err why -> (paneUpdate (PN.Complete m.pane.generation m.pane.source (Err why)) cleared, Nil).
@@ -225,7 +228,7 @@ resize env w h m = if not (L.valid w h) then m else
   l = L.layout w h;
   r = L.pane l;
   next = paneUpdate (PN.Resize r.w r.h (L.px l 16) (L.px l 26)) m;
-  {next | layout = l, page = m.selected / l.capacity, down = False, capture = L.None, hover = L.None, wheel = 0,
+  {next | layout = l, hud = Hud.onResize w h m.hud, page = m.selected / l.capacity, down = False, capture = L.None, hover = L.None, wheel = 0,
     appCommands = [AP.Resize w l.footer]}.
 
 key : unsafe _ -> _ -> _ -> _ .
@@ -233,20 +236,44 @@ key env k m = routeInput env (SI.decode k) m.
 
 routeInput : unsafe _ -> _ -> _ -> _ .
 routeInput env (SI.Focus active) m =
-  {m | inputActive = active, down = False, capture = L.None, hover = L.None, wheel = 0,
+  {m | inputActive = active, hud = Hud.onFocus active m.hud, down = False, capture = L.None, hover = L.None, wheel = 0,
        appCommands = (if m.active > 0 and not m.appFailed then [AP.Deliver (AW.Focus active)] else Nil)}.
-routeInput env SI.Cancel m = {m | down = False, capture = L.None, hover = L.None,
+routeInput env SI.Cancel m = {m | hud = Hud.onCancel m.hud, down = False, capture = L.None, hover = L.None,
   appCommands = (if m.active > 0 and not m.appFailed then [AP.Deliver AW.Cancel] else Nil)}.
 routeInput env ev m | not m.inputActive = m.
-routeInput env (SI.Move x y) m = pointerEvent env 0 x y m.
-routeInput env (SI.Down x y) m = pointerEvent env 1 x y m.
+routeInput env (SI.ModCtrl held) m = if m.hudMode then {m | hud = Hud.onCtrl held m.hud} else m.
+routeInput env (SI.Move x y) m = if m.hudMode then {m | pointerX = x, pointerY = y, hud = Hud.onMove x y m.hud} else pointerEvent env 0 x y m.
+routeInput env (SI.Down x y) m = if m.hudMode then {m | pointerX = x, pointerY = y, hud = Hud.onDown x y m.hud} else pointerEvent env 1 x y m.
+routeInput env (SI.Up x y) m | m.hudMode =
+  (q, tiles, mt, jobs, sessions) = env;
+  target = Hud.hitAll m.hud x y;
+  clicked = m.hud.down and m.hud.capture == target;
+  h1 = Hud.onUp x y m.hud;
+  if not clicked then {m | pointerX = x, pointerY = y, hud = h1}
+  else case target of
+    L.HLauncher -> {m | pointerX = x, pointerY = y, hudMode = False, hud = Hud.dismissPopovers h1}
+  | L.HSysItem 4 -> {m | pointerX = x, pointerY = y, hudMode = False, hud = Hud.dismissPopovers h1}
+  | L.HShortcut i -> (case Hud.recentAt i (hudShortcuts tiles) of
+      None -> {m | pointerX = x, pointerY = y, hud = h1}
+    | Some (tid, title) -> {m | pointerX = x, pointerY = y, hud = Hud.openWindow tid title False h1})
+  | L.HRecent i -> (case Hud.recentAt i m.hud.recents of
+      None -> {m | pointerX = x, pointerY = y, hud = h1}
+    | Some (tid, title) -> {m | pointerX = x, pointerY = y, hud = Hud.openWindow tid title False h1})
+  | other -> {m | pointerX = x, pointerY = y, hud = h1}.
 routeInput env (SI.Up x y) m = pointerEvent env 2 x y m.
+routeInput env (SI.Key k) m | m.hudMode =
+  if k == 1 then {m | hud = Hud.onEscape m.hud}
+  else if k == 68 then {m | hud = Hud.toggleKeyReveal m.hud}
+  else if k == 60 then {m | hudMode = False, hud = Hud.dismissPopovers m.hud}
+  else {m | hud = Hud.onKey k m.hud}.
 routeInput env (SI.Key k) m =
-  next = keyCode env k {m | down = False, capture = L.None};
-  if m.active > 0 and m.down and not m.appFailed and next.active > 0 then
-    {next | appCommands = AP.Deliver AW.Cancel :: next.appCommands}
+  if k == 60 and m.active == 0 then {m | hudMode = True, hud = Hud.requestConnProbe m.hud}
   else
-    next.
+    next = keyCode env k {m | down = False, capture = L.None};
+    if m.active > 0 and m.down and not m.appFailed and next.active > 0 then
+      {next | appCommands = AP.Deliver AW.Cancel :: next.appCommands}
+    else
+      next.
 
 keyCode : unsafe _ -> _ -> _ -> _ .
 keyCode env 1 m =
@@ -338,8 +365,10 @@ pointerContent env x y buttons m =
   else if m.active > 0 and not m.appFailed and (m.capture == L.Content or m.hover == L.Content) then
     {m | appCommands = [AP.Deliver (AW.Pointer x y buttons)]}
   else m.
-wheel env dy dx m = if not m.inputActive or (m.focus != L.Content and m.focus != L.Scrollbar) then m else
-  if scrollable m.active then
+wheel env dy dx m = if not m.inputActive then m
+  else if m.hudMode then {m | hud = Hud.onWheel dy dx m.hud}
+  else if m.focus != L.Content and m.focus != L.Scrollbar then m
+  else if scrollable m.active then
     amount = m.wheel - dy * 3;
     scrollBy env {m | wheel = amount % 10, down = False, capture = L.None} (amount / 10)
   else if m.active > 0 and not m.appFailed then {m | down = False, capture = L.None, appCommands =
@@ -388,6 +417,107 @@ appEffects me sessions m (command :: rest) =
     | Ok (AW.Closed sid result) -> m
     | Ok other -> {m | appFailed = True, status = "Invalid app session reply - R RETRY / ESC HOME"};
   appEffects me sessions next rest.
+
+# ---- Desktop HUD live per-window app sessions --------------------------------
+hudAppPairs : (ts : List _ | measure ts) -> List (String, String) .
+hudAppPairs ts = case ts of
+    Nil -> Nil
+  | Tile id title hint ti :: rest ->
+      if ti == fileTable or ti >= 0 then (id, title) :: hudAppPairs rest
+      else hudAppPairs rest.
+hudAllPairs : (ts : List _ | measure ts) -> List (String, String) .
+hudAllPairs ts = case ts of
+    Nil -> Nil
+  | Tile id title hint ti :: rest -> (id, title) :: hudAllPairs rest.
+hudShortcuts tiles =
+  apps = hudAppPairs tiles;
+  if apps != Nil then apps else hudAllPairs tiles.
+
+findTileById : String -> (ts : List _ | measure ts) -> Option _ .
+findTileById target ts = case ts of
+    Nil -> None
+  | Tile id title hint ti :: rest ->
+      if id == target then Some (Tile id title hint ti) else findTileById target rest.
+
+findHudSession : Int -> (ss : List _ | measure ss) -> Option _ .
+findHudSession id ss = case ss of
+    Nil -> None
+  | (wid, sess) :: rest -> if wid == id then Some sess else findHudSession id rest.
+dropHudSession : Int -> (ss : List _ | measure ss) -> List _ .
+dropHudSession id ss = case ss of
+    Nil -> Nil
+  | (wid, sess) :: rest -> if wid == id then dropHudSession id rest else (wid, sess) :: dropHudSession id rest.
+
+applyHudReply : unsafe _ -> _ -> _ -> _ .
+applyHudReply winId m reply = case reply of
+    Err why ->
+      _ = Sys.logAt 2 "shell hud app #{winId}: {why}";
+      {m | hud = Hud.applyError winId why m.hud}
+  | Ok (AW.Frame sid rev tree vals status) ->
+      {m | hud = Hud.applyFrame winId (AW.Frame sid rev tree vals status) m.hud}
+  | Ok (AW.Closed sid result) -> m
+  | Ok other ->
+      {m | hud = Hud.applyError winId "Invalid app session reply" m.hud}.
+
+hudStartSession : unsafe _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ .
+hudStartSession me ns st winId aid tab bw bh m =
+  sess = spawn (AP.run me (Some ns) st bw bh);
+  next = {m | hudSessions = (winId, sess) :: dropHudSession winId m.hudSessions};
+  applyHudReply winId next (AP.call me sess (AP.OpenNamed aid tab)).
+
+hudEffects : unsafe _ -> _ -> _ -> _ -> _ .
+hudEffects me env m Nil = m.
+hudEffects me env m (cmd :: rest) =
+  next = hudEffectOne me env m cmd;
+  hudEffects me env next rest.
+
+hudEffectOne : unsafe _ -> _ -> _ -> _ -> _ .
+hudEffectOne me env m (Hud.HLaunch winId tileId bw bh) =
+  (q, tiles, mt, jobs, sessions) = env;
+  QS.Qsys ns st vfs log apps = q;
+  case findTileById tileId tiles of
+    None -> {m | hud = Hud.applyError winId "Unknown app: {tileId}" m.hud}
+  | Some (Tile id title hint ti) ->
+      if ti == 0 - 100 then
+        {m | hud = Hud.applyError winId "Archive load was refused" m.hud}
+      else if ti == fileTable then
+        found = case attachedAt id m.attached of
+            Ok hit -> Ok (hit, m.attached)
+          | Err none -> (case attachFile me ns id of
+              Err why -> Err why
+            | Ok (aid, tab) -> Ok ((aid, tab), (id, aid, tab) :: m.attached));
+        case found of
+          Err why ->
+            _ = Sys.logAt 2 "shell hud: cannot open {id}: {why}";
+            {m | hud = Hud.applyError winId why m.hud}
+        | Ok ((aid, tab), attached) ->
+            hudStartSession me ns st winId aid tab bw bh {m | attached = attached}
+      else if ti < 0 then
+        {m | hud = Hud.applyError winId "Built-in shortcut (open from Home)" m.hud}
+      else
+        hudStartSession me ns st winId id ti bw bh m.
+hudEffectOne me env m (Hud.HDeliver winId ev) = case findHudSession winId m.hudSessions of
+    None -> m
+  | Some sess -> applyHudReply winId m (AP.call me sess (AP.Deliver ev)).
+hudEffectOne me env m (Hud.HResize winId bw bh) = case findHudSession winId m.hudSessions of
+    None -> m
+  | Some sess -> applyHudReply winId m (AP.call me sess (AP.Resize bw bh)).
+hudEffectOne me env m (Hud.HClose winId) = case findHudSession winId m.hudSessions of
+    None -> m
+  | Some sess ->
+      _ = AP.stop me sess;
+      _ = kill sess;
+      {m | hudSessions = dropHudSession winId m.hudSessions}.
+hudEffectOne me env m Hud.HProbeConn =
+  (q, tiles, mt, jobs, sessions) = env;
+  QS.Qsys ns st vfs log apps = q;
+  case readUrl me ns "/services/net/status" of
+    Ok s ->
+      if String.len s > 0 then {m | hud = Hud.applyConnStatus True "Network online" s m.hud}
+      else {m | hud = Hud.applyConnStatus False "Local only" "Network status empty" m.hud}
+  | Err why -> (case readUrl me ns "/services/" of
+      Ok _ -> {m | hud = Hud.applyConnStatus False "Local only" "No network service mounted" m.hud}
+    | Err why2 -> {m | hud = Hud.applyConnStatus False "Connections: unavailable" why2 m.hud}).
 
 # UI components for the main profile page. Ideally should be modular and reusable.
 text s c size = Lbl [Fs size, Fg c] s.
@@ -440,7 +570,7 @@ surface m body leftTarget leftTitle rightTarget rightTitle status =
 
 # Main profile page views and sheets
 home ts m = surface m (grid ts m) L.Previous "< PREVIOUS PAGE" L.Next "NEXT PAGE >"
-  "PAGE {m.page + 1} / {pagesAt m ts}   {m.status}".
+  "PAGE {m.page + 1} / {pagesAt m ts}   F2 HUD   {m.status}".
 sheet m title body =
   l = m.layout; p = L.panel l;
   surface m (Box [Col, W p.w, H p.h, Pad (L.px l 20), Gap (L.px l 12), Round (L.px l 24), Bg (65, 98, 155), S2.Clip]
@@ -468,10 +598,13 @@ builtinTree self ns mt m = sheet m "Welcome to QOS"
 view self env vp m =
   (q, tiles, mt, jobs, sessions) = env;
   l = m.layout;
-  tree = if m.active == 0 then home tiles m else if m.active < 0 then builtin self env m else appTree m;
-  (es, slots) = S2.buildW (l.w, l.h) tree;
-  vals = if m.active > 0 then (case m.inner of AW.Frame sid revision tree vals status -> vals | other -> Nil) else Nil;
-  (S2.sceneAt l.h Nil Nil, (cat es (S2.dyns slots vals), S2.camAt l.h), m.snap).
+  if m.hudMode then
+    (S2.sceneAt l.h Nil Nil, (Hud.render m.hud m.clock (hudShortcuts tiles), S2.camAt l.h), m.snap)
+  else
+    tree = if m.active == 0 then home tiles m else if m.active < 0 then builtin self env m else appTree m;
+    (es, slots) = S2.buildW (l.w, l.h) tree;
+    vals = if m.active > 0 then (case m.inner of AW.Frame sid revision tree vals status -> vals | other -> Nil) else Nil;
+    (S2.sceneAt l.h Nil Nil, (cat es (S2.dyns slots vals), S2.camAt l.h), m.snap).
 appTree m = case m.inner of
     AW.Frame sid revision tree vals status -> if m.appFailed and sid == 0 then
       sheet m "Application unavailable" [label m.layout m.status accent 14 (m.layout.content - 40)]

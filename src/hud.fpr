@@ -1,0 +1,882 @@
+# Pure Desktop HUD window manager, shell surface (System/Connections/Open/Recents/Wallpaper),
+# action-row state machine, and scene2d view.
+# Implements Slices 1 & 2 of qos/docs/2026-12-14-MAIN-GUI-SHELL-HUD-INTENT.md with
+# pure HudCmd effects for per-window live appclient sessions and connection probes.
+# All layout coordinates and hit-tests come from mods/shelllayout.
+profile extbase.
+
+L = use "mods/shelllayout".
+S2 = use "mods/scene2d".
+AW = use "mods/appwire".
+List = use "std/list".
+
+Box = S2.Box. Lbl = S2.Lbl.
+Row = S2.Row. Col = S2.Col. Pad = S2.Pad. Gap = S2.Gap.
+W = S2.W. H = S2.H. Grow = S2.Grow. Fs = S2.Fs.
+Bg = S2.Bg. Bga = S2.Bga. Fg = S2.Fg. Round = S2.Round.
+Center = S2.Center. Mid = S2.Mid. Shadow = S2.Shadow.
+
+# Pure effect commands drained by guishell.performEffects.
+HudCmd = Type (HLaunch Int String Int Int | HDeliver Int AW.Event | HResize Int Int Int | HClose Int | HProbeConn).
+
+# App-provided upper-left HUD control (label, AW.Key code to deliver on click).
+HudCtrl = Type (HudCtrl String Int).
+defaultCtrls tileId =
+  if strIndexOf "Editor" tileId >= 0 or strIndexOf "editor" tileId >= 0 then
+    [HudCtrl "Menu" (AW.ctrl AW.keyO), HudCtrl "Out" (AW.ctrl AW.keyJ), HudCtrl "Save" (AW.ctrl AW.keyS)]
+  else if strIndexOf "Files" tileId >= 0 or strIndexOf "browser" tileId >= 0 or strIndexOf "Browser" tileId >= 0 then
+    [HudCtrl "Menu" AW.keyR, HudCtrl "<" AW.keyBackspace, HudCtrl ">" AW.keyEnter]
+  else Nil.
+defaultTabs tileId title =
+  if defaultCtrls tileId != Nil then [title] else Nil.
+
+# Wallpaper modes: starless Dust Mesh (default), Dust Mesh with green star, or plain opaque.
+Wallpaper = Type (WStarless | WStar | WPlain).
+nextWallpaper WStarless = WStar.
+nextWallpaper WStar = WPlain.
+nextWallpaper WPlain = WStarless.
+wallpaperLabel WStarless = "Dust Mesh".
+wallpaperLabel WStar = "Dust Mesh (Star)".
+wallpaperLabel WPlain = "Plain".
+
+# ---- Palette (Dust Mesh dark desktop + translucent/opaque HUD pills) ---------
+bgCanvas = (12, 24, 34).
+bgMeshA = (18, 36, 48).
+bgMeshB = (22, 46, 58).
+bgMeshStar = (160, 740, 520, 420).
+bgWinDark = (22, 32, 42).
+bgWinHeader = (28, 40, 52).
+bgPill = (18, 30, 42, 820).
+bgPillHot = (44, 72, 96, 920).
+bgPillAccent = (64, 150, 128, 920).
+bgCloseHot = (760, 240, 260, 920).
+bgPillOpaque = (24, 38, 52).
+bgPillHotOpaque = (52, 82, 108).
+bgPillAccentOpaque = (58, 138, 118).
+bgCloseHotOpaque = (760, 240, 260).
+bordSubtle = (70, 102, 124).
+bordFocus = (280, 760, 620).
+ink = (935, 955, 975).
+dim = (560, 660, 740).
+accent = (320, 820, 660).
+warnDot = (860, 640, 240).
+
+emptyFrame = AW.Frame 0 0 (Box Nil Nil) Nil "".
+
+bodyRect l win =
+  ch = L.hudChromeH l;
+  L.rect win.bounds.x (win.bounds.y + ch) win.bounds.w (L.max 1 (win.bounds.h - ch)).
+
+clipStr maxLen s = if String.len s <= maxLen then s else String.sub s 0 maxLen.
+
+# ---- State -------------------------------------------------------------------
+# windows is ordered back-to-front (the last element is topmost / highest z).
+init l = {
+  layout = l,
+  nextId = 1,
+  windows = Nil,
+  focused = 0,
+  recents = Nil,
+  profileId = "main",
+  wallpaper = WStarless,
+  opaqueChrome = False,
+  alwaysShowControls = False,
+  sysOpen = False,
+  connOpen = False,
+  connOnline = False,
+  connLabel = "Connections: unavailable",
+  connDetail = "No network status source",
+  ctrlHeld = False,
+  ctrlSuppressed = False,
+  hoverReveal = 0,
+  keyReveal = 0,
+  dwellWin = 0,
+  dwellGen = 0,
+  dwellElapsed = 0,
+  dwellActive = False,
+  down = False,
+  capture = L.HNone,
+  hover = L.HNone,
+  dragWin = 0,
+  dragKind = 0,
+  dragStartX = 0,
+  dragStartY = 0,
+  dragOrig = L.rect 0 0 320 220,
+  closeGuard = 0,
+  inputActive = True,
+  cmds = Nil
+}.
+
+clearCmds h = {h | cmds = Nil}.
+pushCmd c h = {h | cmds = List.append h.cmds [c]}.
+
+# Visible state key for retained rendering. Deliberately excludes dwellElapsed
+# and cmds so idle ticks while counting up to 430 ms do not trigger repaints.
+visualKey h = (
+  (h.layout, h.focused, h.ctrlHeld, h.ctrlSuppressed, h.hoverReveal, h.keyReveal),
+  (h.hover, h.closeGuard, h.inputActive, h.recents, winVisuals h.windows),
+  (h.wallpaper, h.opaqueChrome, h.alwaysShowControls, h.sysOpen, h.connOpen, h.connOnline, h.connLabel, h.connDetail, h.profileId)
+).
+
+frameKey (AW.Frame sid rev tree vals status) = (sid, tree, vals, status).
+frameKey other = (0, Box Nil Nil, Nil, "").
+
+winVisuals : (ws : List _ | measure ws) -> _ .
+winVisuals ws = case ws of
+    Nil -> Nil
+  | w :: rest -> (w.id, w.title, w.bounds, w.minimized, w.maximized, w.dirty, w.failed, w.status, w.ctrls, w.tabs, w.activeTab, frameKey w.frame) :: winVisuals rest.
+
+# ---- Reveal & surface toggles ------------------------------------------------
+isRevealed h winId =
+  h.alwaysShowControls
+  or h.hoverReveal == winId
+  or h.keyReveal == winId
+  or (h.ctrlHeld and not h.ctrlSuppressed and h.focused == winId).
+
+clearDwell h = {h | dwellWin = 0, dwellElapsed = 0, dwellActive = False, dwellGen = h.dwellGen + 1}.
+
+clearCapture h = {h | down = False, capture = L.HNone, dragWin = 0, dragKind = 0}.
+
+dismissPopovers h = {h | sysOpen = False, connOpen = False}.
+
+dismissAllReveals h =
+  d = clearDwell (dismissPopovers h);
+  {d | hoverReveal = 0, keyReveal = 0, ctrlSuppressed = h.ctrlHeld, closeGuard = 0}.
+
+cycleWallpaper h = {h | wallpaper = nextWallpaper h.wallpaper}.
+toggleOpaqueChrome h = {h | opaqueChrome = not h.opaqueChrome}.
+toggleAlwaysShowControls h = {h | alwaysShowControls = not h.alwaysShowControls}.
+toggleSysPopover h =
+  open = not h.sysOpen;
+  {h | sysOpen = open, connOpen = False}.
+toggleConnPopover h =
+  open = not h.connOpen;
+  h1 = {h | connOpen = open, sysOpen = False};
+  if open then pushCmd HProbeConn h1 else h1.
+requestConnProbe h = pushCmd HProbeConn h.
+
+applyConnStatus online label detail h =
+  {h | connOnline = online, connLabel = clipStr 40 label, connDetail = clipStr 64 detail}.
+
+# ---- Window operations -------------------------------------------------------
+openWindow tileId title dirty h =
+  id = h.nextId;
+  b = L.hudDefaultWin h.layout (List.length h.windows);
+  win = {id = id, tileId = tileId, title = title, bounds = b, savedBounds = b, minimized = False, maximized = False, dirty = dirty, ctrls = defaultCtrls tileId, tabs = defaultTabs tileId title, activeTab = 0, frame = emptyFrame, failed = False, status = "Loading"};
+  br = bodyRect h.layout win;
+  recents = addRecent tileId title h.recents;
+  d = clearDwell (clearCapture (dismissPopovers h));
+  pushCmd (HLaunch id tileId br.w br.h)
+    {d | nextId = id + 1, windows = List.append h.windows [win], focused = id, recents = recents, hoverReveal = 0, keyReveal = 0, closeGuard = 0}.
+
+setWindowControls winId ctrls h =
+  {h | windows = updateWin winId (fn w -> {w | ctrls = ctrls}) h.windows}.
+
+setWindowTabs winId tabs activeIdx h =
+  n = List.length tabs;
+  clamped = if n <= 0 then 0 else L.clamp 0 (n - 1) activeIdx;
+  {h | windows = updateWin winId (fn w -> {w | tabs = tabs, activeTab = clamped}) h.windows}.
+
+selectTab winId idx h = case findWin winId h.windows of
+    None -> h
+  | Some w ->
+      n = List.length w.tabs;
+      if n <= 0 then h
+      else {h | windows = updateWin winId (fn x -> {x | activeTab = L.clamp 0 (n - 1) idx}) h.windows}.
+
+cycleOverflowTab winId h = case findWin winId h.windows of
+    None -> h
+  | Some w ->
+      n = List.length w.tabs;
+      if n <= 1 then h
+      else {h | windows = updateWin winId (fn x -> {x | activeTab = (x.activeTab + 1) % n}) h.windows}.
+
+ctrlAt : Int -> (cs : List HudCtrl | measure cs) -> Option HudCtrl .
+ctrlAt i cs = case cs of
+    Nil -> None
+  | c :: rest -> if i == 0 then Some c else ctrlAt (i - 1) rest.
+
+invokeWinCtrl winId idx h = case findWin winId h.windows of
+    None -> h
+  | Some w -> case ctrlAt idx w.ctrls of
+      None -> h
+    | Some (HudCtrl _ keyCode) -> pushCmd (HDeliver winId (AW.Key keyCode)) h.
+
+applyFrame winId frame h =
+  ws = updateWin winId (fn w -> {w | frame = frame, failed = False, status = frameStatus frame}) h.windows;
+  {h | windows = ws}.
+
+applyError winId why h =
+  ws = updateWin winId (fn w -> {w | failed = True, status = clipStr 80 why}) h.windows;
+  {h | windows = ws}.
+
+frameStatus (AW.Frame sid rev tree vals status) = status.
+frameStatus other = "".
+
+findWin : Int -> (ws : List _ | measure ws) -> Option _ .
+findWin id ws = case ws of
+    Nil -> None
+  | w :: rest -> if w.id == id then Some w else findWin id rest.
+
+updateWin : Int -> (_ -> _) -> (ws : List _ | measure ws) -> List _ .
+updateWin id f ws = case ws of
+    Nil -> Nil
+  | w :: rest -> (if w.id == id then f w else w) :: updateWin id f rest.
+
+removeWin : Int -> (ws : List _ | measure ws) -> List _ .
+removeWin id ws = case ws of
+    Nil -> Nil
+  | w :: rest -> if w.id == id then rest else w :: removeWin id rest.
+
+raiseWin id h = case findWin id h.windows of
+    None -> h
+  | Some w ->
+      rest = removeWin id h.windows;
+      raised = {w | minimized = False};
+      d = if h.focused == id then h else clearDwell h;
+      {d | windows = List.append rest [raised], focused = id, hoverReveal = (if d.hoverReveal == id then id else 0)}.
+
+topVisibleId : (ws : List _ | measure ws) -> Int .
+topVisibleId ws = topVisibleGo 0 ws.
+topVisibleGo : Int -> (ws : List _ | measure ws) -> Int .
+topVisibleGo acc ws = case ws of
+    Nil -> acc
+  | w :: rest -> topVisibleGo (if w.minimized then acc else w.id) rest.
+
+minimizeWin id h =
+  ws = updateWin id (fn w -> {w | minimized = True}) h.windows;
+  nextFocus = if h.focused == id then topVisibleId ws else h.focused;
+  d = clearDwell (clearCapture h);
+  {d | windows = ws, focused = nextFocus,
+       hoverReveal = (if d.hoverReveal == id then 0 else d.hoverReveal),
+       keyReveal = (if d.keyReveal == id then 0 else d.keyReveal),
+       closeGuard = (if d.closeGuard == id then 0 else d.closeGuard)}.
+
+toggleMaximizeWin id h =
+  l = h.layout;
+  ws = updateWin id (fn w ->
+    if w.maximized then {w | maximized = False, bounds = L.hudClampWin l w.savedBounds}
+    else {w | maximized = True, savedBounds = w.bounds, bounds = L.hudMaxBounds l}) h.windows;
+  d = clearDwell (clearCapture h);
+  h1 = {d | windows = ws, focused = id};
+  case findWin id ws of
+    None -> h1
+  | Some w -> br = bodyRect l w; pushCmd (HResize id br.w br.h) h1.
+
+# Close is a lifecycle request: dirty windows enter closeGuard instead of dying.
+requestCloseWin id h = case findWin id h.windows of
+    None -> h
+  | Some w ->
+      if w.dirty and h.closeGuard != id then
+        d = clearDwell (clearCapture h);
+        {d | focused = id, closeGuard = id, hoverReveal = 0, keyReveal = 0}
+      else
+        forceCloseWin id h.
+
+cancelCloseGuard h = {h | closeGuard = 0}.
+
+forceCloseWin id h =
+  ws = removeWin id h.windows;
+  nextFocus = if h.focused == id then topVisibleId ws else h.focused;
+  d = clearDwell (clearCapture h);
+  pushCmd (HClose id)
+    {d | windows = ws, focused = nextFocus,
+         hoverReveal = (if d.hoverReveal == id then 0 else d.hoverReveal),
+         keyReveal = (if d.keyReveal == id then 0 else d.keyReveal),
+         closeGuard = (if d.closeGuard == id then 0 else d.closeGuard)}.
+
+# Recents: bounded (max 6), deduplicated by tileId, profile-scoped, distinct from Open.
+addRecent tileId title rs = takeN 6 ((tileId, title) :: dropRecent tileId rs).
+dropRecent : String -> (rs : List (String, String) | measure rs) -> List (String, String) .
+dropRecent id rs = case rs of
+    Nil -> Nil
+  | (k, v) :: rest -> if k == id then dropRecent id rest else (k, v) :: dropRecent id rest.
+takeN : (n : Int | measure n) -> List a -> List a .
+takeN n xs = if n <= 0 then Nil else case xs of
+    Nil -> Nil
+  | x :: rest -> x :: takeN (n - 1) rest.
+clearRecents h = {h | recents = Nil}.
+
+pruneRecents allowFn h = {h | recents = filterRecents allowFn h.recents}.
+filterRecents : (String -> Bool) -> (rs : List (String, String) | measure rs) -> List (String, String) .
+filterRecents allowFn rs = case rs of
+    Nil -> Nil
+  | (k, v) :: rest -> if allowFn k then (k, v) :: filterRecents allowFn rest else filterRecents allowFn rest.
+
+switchProfile newProfile h =
+  if newProfile == h.profileId then h
+  else {h | profileId = newProfile, recents = Nil, sysOpen = False, connOpen = False}.
+
+recentAt : Int -> (rs : List (String, String) | measure rs) -> Option (String, String) .
+recentAt i rs = case rs of
+    Nil -> None
+  | r :: rest -> if i == 0 then Some r else recentAt (i - 1) rest.
+
+# ---- Hit testing (popovers, badges, Open island, windows top-down, desktop) --
+hitAll h x y =
+  l = h.layout;
+  case hitPopovers l h x y of
+    L.HNone ->
+      if L.inside (L.hudSystemBadge l) x y then L.HSysBadge
+      else if L.inside (L.hudConnBadge l) x y then L.HConnBadge
+      else (case hitOpenIsland l h.windows x y of
+        L.HNone -> (case hitWindowsTopFirst h (revList Nil h.windows) x y of
+          L.HNone -> if L.hudCompact l then L.HNone else hitDesktop l h.recents x y
+        | target -> target)
+      | target -> target)
+  | target -> target.
+
+hitPopovers l h x y =
+  if h.sysOpen and L.inside (L.hudSysPopover l) x y then hitSysItems l 0 5 x y
+  else if h.connOpen and L.inside (L.hudConnPopover l) x y then
+    (if L.inside (L.hudConnRefreshBtn l) x y then L.HConnRefresh else L.HNone)
+  else L.HNone.
+
+hitSysItems : _ -> Int -> (rem : Int | measure rem) -> Int -> Int -> L.HudTarget .
+hitSysItems l i rem x y = if rem <= 0 then L.HNone else
+  if L.inside (L.hudSysItem l i) x y then L.HSysItem i
+  else hitSysItems l (i + 1) (rem - 1) x y.
+
+revList : List a -> (xs : List a | measure xs) -> List a .
+revList acc xs = case xs of
+    Nil -> acc
+  | x :: rest -> revList (x :: acc) rest.
+
+hitWindowsTopFirst : _ -> (ws : List _ | measure ws) -> Int -> Int -> L.HudTarget .
+hitWindowsTopFirst h ws x y = case ws of
+    Nil -> L.HNone
+  | w :: rest ->
+      if w.minimized then hitWindowsTopFirst h rest x y
+      else case L.hudHitWinWith h.layout w.id w.bounds (isRevealed h w.id) (List.length w.ctrls) (List.length w.tabs) x y of
+        L.HNone -> hitWindowsTopFirst h rest x y
+      | target -> target.
+
+hitOpenIsland l ws x y =
+  n = List.length ws;
+  if n == 0 then L.HNone
+  else hitOpenGo l n ws 0 x y.
+hitOpenGo : _ -> Int -> (ws : List _ | measure ws) -> Int -> Int -> Int -> L.HudTarget .
+hitOpenGo l n ws i x y = case ws of
+    Nil -> L.HNone
+  | w :: rest ->
+      if L.inside (L.hudOpenItem l n i) x y then L.HOpen w.id
+      else hitOpenGo l n rest (i + 1) x y.
+
+hitDesktop l rs x y =
+  case hitShortcuts l 0 4 x y of
+    L.HNone ->
+      if rs != Nil and L.inside (L.hudRecentsClearBtn l) x y then L.HRecentsClear
+      else hitRecents l rs 0 x y
+  | target -> target.
+
+hitShortcuts : _ -> Int -> (rem : Int | measure rem) -> Int -> Int -> L.HudTarget .
+hitShortcuts l i rem x y = if rem <= 0 then L.HNone else
+  if L.inside (L.hudShortcut l i) x y then L.HShortcut i
+  else hitShortcuts l (i + 1) (rem - 1) x y.
+
+hitRecents : _ -> (rs : List _ | measure rs) -> Int -> Int -> Int -> L.HudTarget .
+hitRecents l rs i x y = case rs of
+    Nil -> L.HNone
+  | _ :: rest ->
+      if L.inside (L.hudRecentItem l i) x y then L.HRecent i
+      else hitRecents l rest (i + 1) x y.
+
+# ---- Input & dwell state machine ---------------------------------------------
+onResize w h st =
+  if not (L.valid w h) then st else
+  l = L.layout w h;
+  clamped = clampAll l st.windows;
+  d = clearDwell (clearCapture (dismissPopovers st));
+  resizeCmds l clamped {d | layout = l, windows = clamped, hover = L.HNone, hoverReveal = 0}.
+
+resizeCmds : _ -> (ws : List _ | measure ws) -> _ -> _ .
+resizeCmds l ws st = case ws of
+    Nil -> st
+  | w :: rest ->
+      br = bodyRect l w;
+      resizeCmds l rest (pushCmd (HResize w.id br.w br.h) st).
+
+clampAll : _ -> (ws : List _ | measure ws) -> List _ .
+clampAll l ws = case ws of
+    Nil -> Nil
+  | w :: rest ->
+      b = if w.maximized then L.hudMaxBounds l else L.hudClampWin l w.bounds;
+      {w | bounds = b, savedBounds = L.hudClampWin l w.savedBounds} :: clampAll l rest.
+
+onFocus active st =
+  d = clearDwell (clearCapture (dismissPopovers st));
+  st1 = if active then {d | inputActive = True}
+        else {d | inputActive = False, ctrlHeld = False, ctrlSuppressed = False, hover = L.HNone, hoverReveal = 0, keyReveal = 0};
+  if st1.focused > 0 then pushCmd (HDeliver st1.focused (AW.Focus active)) st1 else st1.
+
+onCancel st =
+  d = clearDwell (clearCapture (dismissPopovers st));
+  st1 = {d | hover = L.HNone, hoverReveal = 0};
+  if st1.focused > 0 then pushCmd (HDeliver st1.focused AW.Cancel) st1 else st1.
+
+onCtrl held st =
+  if not st.inputActive then st
+  else if held then {st | ctrlHeld = True, ctrlSuppressed = False}
+  else {st | ctrlHeld = False, ctrlSuppressed = False}.
+
+onEscape st = dismissAllReveals (clearCapture st).
+
+onKey k st =
+  if not st.inputActive or st.focused == 0 or st.closeGuard != 0 then st
+  else case findWin st.focused st.windows of
+    None -> st
+  | Some w -> if w.minimized or w.failed then st else pushCmd (HDeliver w.id (AW.Key k)) st.
+
+onWheel dy dx st =
+  if not st.inputActive or st.focused == 0 then st
+  else case findWin st.focused st.windows of
+    None -> st
+  | Some w -> if w.minimized or w.failed then st else pushCmd (HDeliver w.id (AW.Wheel dy dx)) st.
+
+# Named keyboard reveal for the focused window (accessible path without hover).
+toggleKeyReveal st =
+  if st.focused == 0 then st
+  else if st.keyReveal == st.focused then {st | keyReveal = 0}
+  else {st | keyReveal = st.focused}.
+
+# Advance dwell by dtMs (e.g. 100 ms per ETick) and deliver Tick to focused live window.
+onTick dtMs st =
+  if not st.inputActive then st else
+  st1 = if not st.dwellActive or st.dwellWin == 0 then st
+    else
+      elapsed = st.dwellElapsed + dtMs;
+      if elapsed >= L.hudDwellMs then
+        {st | dwellActive = False, dwellElapsed = elapsed, hoverReveal = st.dwellWin}
+      else
+        {st | dwellElapsed = elapsed};
+  if st1.focused > 0 then
+    case findWin st1.focused st1.windows of
+      None -> st1
+    | Some w -> if w.minimized or w.failed then st1 else pushCmd (HDeliver w.id AW.Tick) st1
+  else st1.
+
+deliverBodyPointer winId x y buttons st = case findWin winId st.windows of
+    None -> st
+  | Some w ->
+      if w.minimized or w.failed then st
+      else
+        br = bodyRect st.layout w;
+        pushCmd (HDeliver winId (AW.Pointer (x - br.x) (y - br.y) buttons)) st.
+
+onMove x y st =
+  if not st.inputActive then st
+  else if st.down and st.dragWin != 0 then applyDrag x y st
+  else
+    target = hitAll st x y;
+    st1 = updateHoverReveal x y target {st | hover = target};
+    st2 = updateDwell target st1;
+    case st2.capture of
+      L.HWinBody id -> deliverBodyPointer id x y (if st2.down then 1 else 0) st2
+    | other -> case target of
+        L.HWinBody id -> deliverBodyPointer id x y (if st2.down then 1 else 0) st2
+      | other2 -> st2.
+
+updateHoverReveal x y target st =
+  if st.hoverReveal == 0 then st
+  else case findWin st.hoverReveal st.windows of
+    None -> {st | hoverReveal = 0}
+  | Some w ->
+      if not w.minimized and L.inside (L.hudActionRow st.layout w.bounds) x y then st
+      else {st | hoverReveal = 0}.
+
+updateDwell target st =
+  if st.down then clearDwell st
+  else case target of
+    L.HWinMin id ->
+      if st.hoverReveal == id then clearDwell st
+      else if st.dwellActive and st.dwellWin == id then st
+      else {st | dwellWin = id, dwellGen = st.dwellGen + 1, dwellElapsed = 0, dwellActive = True}
+  | other -> if st.dwellActive then clearDwell st else st.
+
+applyDrag x y st =
+  dx = x - st.dragStartX;
+  dy = y - st.dragStartY;
+  l = st.layout;
+  orig = st.dragOrig;
+  ws = updateWin st.dragWin (fn w ->
+    if st.dragKind == 1 then
+      {w | maximized = False, bounds = L.hudClampWin l (L.rect (orig.x + dx) (orig.y + dy) orig.w orig.h)}
+    else
+      {w | maximized = False, bounds = L.hudClampWin l (L.rect orig.x orig.y (orig.w + dx) (orig.h + dy))}) st.windows;
+  {st | windows = ws}.
+
+isPopoverTarget t = case t of
+    L.HSysBadge -> True
+  | L.HConnBadge -> True
+  | L.HSysItem _ -> True
+  | L.HConnRefresh -> True
+  | other -> False.
+
+onDown x y st =
+  if not st.inputActive or st.down then st else
+  target = hitAll st x y;
+  base = if isPopoverTarget target then st else dismissPopovers st;
+  st0 = clearDwell {base | hover = target, down = True, capture = target};
+  case target of
+    L.HWinDrag id -> beginDrag id 1 x y (raiseWin id st0)
+  | L.HWinResize id -> beginDrag id 2 x y (raiseWin id st0)
+  | L.HWinBody id -> deliverBodyPointer id x y 1 (raiseWin id st0)
+  | L.HWinMin id -> raiseWin id st0
+  | L.HWinMax id -> raiseWin id st0
+  | L.HWinClose id -> raiseWin id st0
+  | L.HWinCtrl id _ -> raiseWin id st0
+  | L.HWinTab id _ -> raiseWin id st0
+  | L.HWinTabMore id -> raiseWin id st0
+  | other -> st0.
+
+beginDrag id kind x y st = case findWin id st.windows of
+    None -> st
+  | Some w -> {st | dragWin = id, dragKind = kind, dragStartX = x, dragStartY = y, dragOrig = w.bounds}.
+
+onUp x y st =
+  if not st.inputActive then clearCapture st else
+  target = hitAll st x y;
+  wasDown = st.down;
+  cap = st.capture;
+  wasResize = st.dragKind == 2;
+  resizedId = st.dragWin;
+  st0 = clearCapture {st | hover = target};
+  st1 = if wasResize and resizedId > 0 then
+      case findWin resizedId st0.windows of
+        None -> st0
+      | Some w -> br = bodyRect st0.layout w; pushCmd (HResize resizedId br.w br.h) st0
+    else st0;
+  st2 = case cap of
+      L.HWinBody id -> deliverBodyPointer id x y 0 st1
+    | other -> st1;
+  if not wasDown or cap != target then st2
+  else case target of
+    L.HWinMin id -> minimizeWin id st2
+  | L.HWinMax id -> toggleMaximizeWin id st2
+  | L.HWinClose id -> requestCloseWin id st2
+  | L.HWinCtrl id i -> invokeWinCtrl id i st2
+  | L.HWinTab id i -> selectTab id i st2
+  | L.HWinTabMore id -> cycleOverflowTab id st2
+  | L.HOpen id -> raiseWin id st2
+  | L.HSysBadge -> toggleSysPopover st2
+  | L.HConnBadge -> toggleConnPopover st2
+  | L.HSysItem 0 -> cycleWallpaper st2
+  | L.HSysItem 1 -> toggleOpaqueChrome st2
+  | L.HSysItem 2 -> toggleAlwaysShowControls st2
+  | L.HSysItem 3 -> clearRecents st2
+  | L.HConnRefresh -> requestConnProbe st2
+  | L.HRecentsClear -> clearRecents st2
+  | other -> st2.
+
+# ---- Rendering (shared coordinates via scene2d.buildAtPos) -------------------
+pillFill h hot danger =
+  if h.opaqueChrome then
+    Bg (if hot then (if danger then bgCloseHotOpaque else bgPillHotOpaque) else bgPillOpaque)
+  else
+    Bga (if hot then (if danger then bgCloseHot else bgPillHot) else bgPill).
+
+pillAccent h active =
+  if h.opaqueChrome then
+    Bg (if active then bgPillAccentOpaque else bgPillHotOpaque)
+  else
+    Bga (if active then bgPillAccent else bgPillHot).
+
+# shortcuts is a list of (id, title) pairs for the left desktop column.
+render h clock shortcuts =
+  l = h.layout;
+  vp = (l.w, l.h);
+  compact = L.hudCompact l;
+  (baseEs, _) = S2.buildAtPos vp (wallpaperTree l h compact) 0 0 0;
+  meshEs = if compact or h.wallpaper == WPlain then Nil else renderDustMesh vp l h 4;
+  scEs = if compact then Nil else renderShortcuts vp l h shortcuts 0 4 12;
+  rcEs = if compact then Nil else renderRecents vp l h h.recents 12;
+  winEs = renderWindows vp l h h.windows 40;
+  badgesEs = renderBadges vp l clock h 860;
+  islandEs = renderOpenIsland vp l h 900;
+  popEs = renderPopovers vp l h 940;
+  List.append baseEs
+    (List.append meshEs
+      (List.append scEs
+        (List.append rcEs
+          (List.append winEs
+            (List.append badgesEs
+              (List.append islandEs popEs)))))).
+
+wallpaperTree l h compact =
+  Box [W l.w, H l.h, Bg bgCanvas, S2.Clip] Nil.
+
+# Static geometric Dust Mesh wallpaper (zero paint loop; starless by default,
+# optional green star focal accent in WStar mode).
+renderDustMesh vp l h d =
+  cx = l.w / 2; cy = l.h / 2;
+  bw = L.max 80 (l.w * 28 / 100);
+  bh = L.max 60 (l.h * 26 / 100);
+  (e1, _) = S2.buildAtPos vp (Box [W bw, H bh, Round (L.px l 28), Bg bgMeshA, S2.Bord (28, 56, 68)] Nil) (cx - bw) (cy - bh / 2) d;
+  (e2, _) = S2.buildAtPos vp (Box [W bw, H bh, Round (L.px l 28), Bg bgMeshB, S2.Bord (34, 68, 82)] Nil) (cx - bw / 4) (cy - bh) (d + 1);
+  (e3, _) = S2.buildAtPos vp (Box [W (bw * 3 / 4), H (bh * 3 / 4), Round (L.px l 22), Bg bgMeshA, S2.Bord (32, 62, 74)] Nil) (cx + bw / 5) (cy + bh / 8) (d + 2);
+  starEs = case h.wallpaper of
+      WStar ->
+        sr = L.px l 24;
+        (se, _) = S2.buildAtPos vp (Box [W sr, H sr, Round (sr / 2), Bga bgMeshStar] Nil) (cx - sr / 2) (cy - sr / 2) (d + 3);
+        se
+    | other -> Nil;
+  List.append e1 (List.append e2 (List.append e3 starEs)).
+
+# Independent System HUD (top left, Interlock mark + clock) and Connections HUD (bottom left).
+renderBadges vp l clock h d =
+  sb = L.hudSystemBadge l;
+  cb = L.hudConnBadge l;
+  sysHot = h.sysOpen or h.hover == L.HSysBadge;
+  connHot = h.connOpen or h.hover == L.HConnBadge;
+  sysNode = Box [Row, W sb.w, H sb.h, Pad (L.px l 10), Gap (L.px l 10), Round (L.px l 12),
+                 pillFill h sysHot False, S2.Bord (if sysHot then bordFocus else bordSubtle), Mid] [
+    Box [W (L.px l 22), H (L.px l 22), Round (L.px l 6), Bg (220, 740, 560), Center, Mid] [
+      Lbl [Fs (L.px l 11), Fg bgCanvas] "QO"
+    ],
+    Box [Col, Gap (L.px l 2)] [
+      Lbl [Fs (L.px l 12), Fg ink] "QOS MAIN",
+      Lbl [Fs (L.px l 10), Fg dim] clock
+    ]
+  ];
+  connNode = Box [Row, W cb.w, H cb.h, Pad (L.px l 10), Gap (L.px l 8), Round (L.px l 12),
+                  pillFill h connHot False, S2.Bord (if connHot then bordFocus else bordSubtle), Mid] [
+    Box [W (L.px l 8), H (L.px l 8), Round (L.px l 4), Bg (if h.connOnline then accent else warnDot)] Nil,
+    Lbl [Fs (L.px l 11), Fg ink, S2.Ellip (L.max 24 (cb.w - L.px l 36))] h.connLabel
+  ];
+  (sEs, _) = S2.buildAtPos vp sysNode sb.x sb.y d;
+  (cEs, _) = S2.buildAtPos vp connNode cb.x cb.y (d + 2);
+  List.append sEs cEs.
+
+renderPopovers vp l h d =
+  sysEs = if not h.sysOpen then Nil else
+    p = L.hudSysPopover l;
+    node = Box [Col, W p.w, H p.h, Pad (L.px l 10), Gap (L.px l 6), Round (L.px l 14),
+                pillFill h False False, Shadow, S2.Bord bordFocus] [
+      sysRow l h 0 "Wallpaper: {wallpaperLabel h.wallpaper}",
+      sysRow l h 1 "Surface: {(if h.opaqueChrome then "Opaque" else "Glass")}",
+      sysRow l h 2 "Controls: {(if h.alwaysShowControls then "Always visible" else "Dwell / Ctrl")}",
+      sysRow l h 3 "Clear Recents ({List.length h.recents})",
+      sysRow l h 4 "Home / Launcher"
+    ];
+    (es, _) = S2.buildAtPos vp node p.x p.y d;
+    es;
+  connEs = if not h.connOpen then Nil else
+    p = L.hudConnPopover l;
+    rb = L.hudConnRefreshBtn l;
+    refHot = h.hover == L.HConnRefresh;
+    node = Box [Col, W p.w, H p.h, Pad (L.px l 10), Gap (L.px l 6), Round (L.px l 14),
+                pillFill h False False, Shadow, S2.Bord bordFocus] [
+      Box [Row, Gap (L.px l 8), Mid] [
+        Box [W (L.px l 8), H (L.px l 8), Round (L.px l 4), Bg (if h.connOnline then accent else warnDot)] Nil,
+        Lbl [Fs (L.px l 12), Fg ink, S2.Ellip (L.max 40 (p.w - L.px l 36))] h.connLabel
+      ],
+      Lbl [Fs (L.px l 11), Fg dim, S2.Ellip (L.max 40 (p.w - L.px l 20))] h.connDetail,
+      Box [Grow] Nil,
+      Box [Row, W rb.w, H rb.h, Pad (L.px l 6), Round (L.px l 8),
+           pillFill h refHot False, S2.Bord (if refHot then bordFocus else bordSubtle), Center, Mid] [
+        Lbl [Fs (L.px l 11), Fg ink] "Refresh status"
+      ]
+    ];
+    (es, _) = S2.buildAtPos vp node p.x p.y d;
+    es;
+  List.append sysEs connEs.
+
+sysRow l h i label =
+  r = L.hudSysItem l i;
+  hot = h.hover == L.HSysItem i;
+  Box [Row, W r.w, H r.h, Pad (L.px l 8), Round (L.px l 8),
+       pillFill h hot False, S2.Bord (if hot then bordFocus else bordSubtle), Mid] [
+    Lbl [Fs (L.px l 11), Fg ink, S2.Ellip (L.max 40 (r.w - L.px l 16))] label
+  ].
+
+renderShortcuts : _ -> _ -> _ -> (xs : List (String, String) | measure xs) -> Int -> Int -> Int -> List _ .
+renderShortcuts vp l h xs i lim d = case xs of
+    Nil -> Nil
+  | (_, title) :: rest ->
+      if i >= lim then Nil else
+      r = L.hudShortcut l i;
+      hot = h.hover == L.HShortcut i;
+      node = Box [Col, W r.w, H r.h, Pad (L.px l 6), Gap (L.px l 4), Round (L.px l 12),
+                  pillFill h hot False, S2.Bord (if hot then bordFocus else bordSubtle), Center, Mid] [
+        Lbl [Fs (L.px l 16), Fg accent] (if String.len title > 0 then String.sub title 0 1 else "?"),
+        Lbl [Fs (L.px l 10), Fg ink, S2.Ellip (L.max 16 (r.w - L.px l 8))] title
+      ];
+      (es, _) = S2.buildAtPos vp node r.x r.y d;
+      List.append es (renderShortcuts vp l h rest (i + 1) lim d).
+
+renderRecents vp l h rs d =
+  if rs == Nil then Nil
+  else
+    hr = L.hudRecentsHeader l;
+    clr = L.hudRecentsClearBtn l;
+    hotClr = h.hover == L.HRecentsClear;
+    hdrNode = Box [Row, W hr.w, H hr.h, Mid] [
+      Lbl [Fs (L.px l 10), Fg dim] "RECENTS",
+      Box [Grow] Nil,
+      Box [Row, W clr.w, H clr.h, Round (L.px l 8), pillFill h hotClr False,
+           S2.Bord (if hotClr then bordFocus else bordSubtle), Center, Mid] [
+        Lbl [Fs (L.px l 10), Fg ink] "Clear"
+      ]
+    ];
+    (hEs, _) = S2.buildAtPos vp hdrNode hr.x hr.y d;
+    List.append hEs (renderRecentItems vp l h rs 0 d).
+
+renderRecentItems : _ -> _ -> _ -> (rs : List (String, String) | measure rs) -> Int -> Int -> List _ .
+renderRecentItems vp l h rs i d = case rs of
+    Nil -> Nil
+  | (_, title) :: rest ->
+      r = L.hudRecentItem l i;
+      hot = h.hover == L.HRecent i;
+      node = Box [Row, W r.w, H r.h, Pad (L.px l 8), Gap (L.px l 8), Round (L.px l 10),
+                  pillFill h hot False, S2.Bord (if hot then bordFocus else bordSubtle), Mid] [
+        Box [W (L.px l 24), H (L.px l 24), Round (L.px l 6), Bg (38, 66, 86), Center, Mid] [
+          Lbl [Fs (L.px l 11), Fg accent] (if String.len title > 0 then String.sub title 0 1 else "?")
+        ],
+        Lbl [Fs (L.px l 11), Fg ink, S2.Ellip (L.max 24 (r.w - L.px l 46))] title
+      ];
+      (es, _) = S2.buildAtPos vp node r.x r.y d;
+      List.append es (renderRecentItems vp l h rest (i + 1) d).
+
+renderWindows : _ -> _ -> _ -> (ws : List _ | measure ws) -> Int -> List _ .
+renderWindows vp l h ws d = case ws of
+    Nil -> Nil
+  | w :: rest ->
+      if w.minimized then renderWindows vp l h rest d
+      else
+        (es, slots) = S2.buildAtPos vp (windowTree l h w) w.bounds.x w.bounds.y d;
+        vals = case w.frame of AW.Frame sid rev tree vs st -> vs | other -> Nil;
+        winBase = if slots == Nil then es else List.append es (S2.dyns slots vals);
+        ctrlEs = renderWinCtrls vp l h w w.ctrls 0 (d + 10);
+        tabEs = renderWinTabs vp l h w (List.length w.ctrls) (List.length w.tabs) (d + 10);
+        winAll = List.append winBase (List.append ctrlEs tabEs);
+        List.append winAll (renderWindows vp l h rest (d + 40)).
+
+renderWinCtrls : _ -> _ -> _ -> _ -> (cs : List HudCtrl | measure cs) -> Int -> Int -> List _ .
+renderWinCtrls vp l h w cs i d = case cs of
+    Nil -> Nil
+  | HudCtrl label _ :: rest ->
+      r = L.hudCtrlBtn l w.bounds i;
+      hot = h.hover == L.HWinCtrl w.id i;
+      node = Box [Row, W r.w, H r.h, Pad (L.px l 4), Round (r.h / 2),
+                  pillFill h hot False, S2.Bord (if hot then bordFocus else bordSubtle), Center, Mid] [
+        Lbl [Fs (L.px l 11), Fg ink, S2.Ellip (L.max 12 (r.w - L.px l 8))] label
+      ];
+      (es, _) = S2.buildAtPos vp node r.x r.y d;
+      List.append es (renderWinCtrls vp l h w rest (i + 1) d).
+
+renderWinTabs vp l h w nCtrls totalTabs d =
+  vis = L.hudVisibleTabs l w.bounds nCtrls totalTabs;
+  if vis <= 0 then Nil
+  else
+    tEs = renderWinTabItems vp l h w nCtrls totalTabs w.tabs 0 vis d;
+    moreEs = if totalTabs > vis then
+        r = L.hudTabMoreBtn l w.bounds nCtrls totalTabs;
+        hot = h.hover == L.HWinTabMore w.id;
+        node = Box [Row, W r.w, H r.h, Pad (L.px l 4), Round (r.h / 2),
+                    pillFill h hot False, S2.Bord (if hot then bordFocus else bordSubtle), Center, Mid] [
+          Lbl [Fs (L.px l 10), Fg ink] "+{totalTabs - vis}"
+        ];
+        (me, _) = S2.buildAtPos vp node r.x r.y d;
+        me
+      else Nil;
+    List.append tEs moreEs.
+
+renderWinTabItems : _ -> _ -> _ -> _ -> Int -> Int -> (ts : List String | measure ts) -> Int -> Int -> Int -> List _ .
+renderWinTabItems vp l h w nCtrls totalTabs ts i lim d = case ts of
+    Nil -> Nil
+  | title :: rest ->
+      if i >= lim then Nil else
+      r = L.hudTabPill l w.bounds nCtrls totalTabs i;
+      active = w.activeTab == i;
+      hot = h.hover == L.HWinTab w.id i;
+      # Non-colour-only current-tab cue: leading bullet marker + accent border/fill.
+      shown = if active then "* {title}" else title;
+      node = Box [Row, W r.w, H r.h, Pad (L.px l 6), Round (r.h / 2),
+                  (if active then pillAccent h True else pillFill h hot False),
+                  S2.Bord (if active or hot then bordFocus else bordSubtle), Center, Mid] [
+        Lbl [Fs (L.px l 11), Fg ink, S2.Ellip (L.max 16 (r.w - L.px l 12))] shown
+      ];
+      (es, _) = S2.buildAtPos vp node r.x r.y d;
+      List.append es (renderWinTabItems vp l h w nCtrls totalTabs rest (i + 1) lim d).
+
+windowTree l h w =
+  focused = h.focused == w.id;
+  rev = isRevealed h w.id;
+  b = w.bounds;
+  s = L.hudBtnSize l;
+  g = L.hudBtnGap l;
+  p = L.hudChromePad l;
+  ch = L.hudChromeH l;
+  bodyH = L.max 1 (b.h - ch);
+  hasHudChrome = w.ctrls != Nil or w.tabs != Nil;
+  actionBtns = if rev then
+      [actionPill l h s "x" (h.hover == L.HWinClose w.id) True,
+       actionPill l h s "[]" (h.hover == L.HWinMax w.id) False,
+       actionPill l h s "-" (h.hover == L.HWinMin w.id) False]
+    else
+      [actionPill l h s "-" (h.hover == L.HWinMin w.id) False];
+  bodyNode = windowBody l h w b.w bodyH;
+  titleNode = if hasHudChrome then Box [W 1, H 1] Nil else
+    Lbl [Fs (L.px l 13), Fg ink, S2.Ellip (L.max 40 (b.w - s * 3 - g * 2 - p * 3))]
+      (if w.dirty then "* {w.title}" else w.title);
+  Box [Col, W b.w, H b.h, Round (L.px l 14), Bg bgWinDark, Shadow, S2.Clip,
+       S2.Bord (if focused then bordFocus else bordSubtle)] [
+    Box [Row, W b.w, H ch, Pad p, Gap (L.px l 8), Bg bgWinHeader, Mid] [
+      titleNode,
+      Box [Grow] Nil,
+      Box [Row, Gap g, Mid] actionBtns
+    ],
+    Box [W b.w, H bodyH, S2.Clip] [bodyNode]
+  ].
+
+windowBody l h w bw bh =
+  if h.closeGuard == w.id then
+    Box [Col, W bw, H bh, Pad (L.px l 16), Gap (L.px l 8)] [
+      Lbl [Fs (L.px l 13), Fg ink] "Unsaved work in {w.title}",
+      Lbl [Fs (L.px l 12), Fg dim] "Click x again to close, or press Esc to cancel."
+    ]
+  else if w.failed then
+    Box [Col, W bw, H bh, Pad (L.px l 16), Gap (L.px l 8)] [
+      Lbl [Fs (L.px l 13), Fg ink] "Application unavailable",
+      Lbl [Fs (L.px l 12), Fg dim, S2.Ellip (L.max 40 (bw - L.px l 32))] w.status
+    ]
+  else case w.frame of
+    AW.Frame sid rev tree vals status ->
+      if sid > 0 then tree
+      else Box [Col, W bw, H bh, Pad (L.px l 16), Gap (L.px l 8)] [
+        Lbl [Fs (L.px l 13), Fg dim] (if w.status != "" then w.status else "Loading {w.title}...")
+      ]
+  | other ->
+      Box [Col, W bw, H bh, Pad (L.px l 16), Gap (L.px l 8)] [
+        Lbl [Fs (L.px l 13), Fg dim] "HUD window ({bw}x{bh})"
+      ].
+
+actionPill l h s glyph hot danger =
+  Box [W s, H s, Round (s / 2), pillFill h hot danger, S2.Bord bordSubtle, Center, Mid] [
+    Lbl [Fs (L.px l 12), Fg ink] glyph
+  ].
+
+renderOpenIsland vp l h d =
+  n = List.length h.windows;
+  if n == 0 then Nil
+  else
+    isl = L.hudOpenIsland l n;
+    (es, _) = S2.buildAtPos vp (openIslandTree l h n isl) isl.x isl.y d;
+    es.
+
+openIslandTree l h n isl =
+  Box [Row, W isl.w, H isl.h, Pad (L.px l 6), Gap (L.px l 6), Round (L.px l 14),
+       pillFill h False False, S2.Bord bordSubtle, Mid]
+    (Lbl [Fs (L.px l 11), Fg dim] "OPEN" :: openPills l h n h.windows 0).
+
+openPills : _ -> _ -> Int -> (ws : List _ | measure ws) -> Int -> List _ .
+openPills l h n ws i = case ws of
+    Nil -> Nil
+  | w :: rest ->
+      r = L.hudOpenItem l n i;
+      active = h.focused == w.id and not w.minimized;
+      pill = Box [Row, W r.w, H r.h, Pad (L.px l 6), Round (L.px l 10),
+                  pillAccent h active, Center, Mid] [
+        Lbl [Fs (L.px l 11), Fg ink, S2.Ellip (L.max 16 (r.w - L.px l 12))] w.title
+      ];
+      pill :: openPills l h n rest (i + 1).
