@@ -151,7 +151,9 @@ diskTile id apps = case apps of
       if id == aid then Tile id name "Onboard .qa application" ti
       else diskTile id rest.
 
-init env = {launch = "", attached = Nil, page = 0, selected = 0, active = 0, inner = AW.Frame 0 0 (Box Nil Nil) Nil "", appFailed = False, appCommands = Nil, logs = Nil, status = "Ready when you are", snap = 0, pane = PN.init, commands = Nil, layout = L.layout width height, focus = L.Tile 0, hover = L.None, inputActive = True, pointerX = 0, pointerY = 0, down = False, capture = L.None, wheel = 0, dragY = 0, dragScroll = 0, clock = "00:00", renderVersion = 0, device = P.init, hudMode = False, hud = Hud.init (L.layout width height), hudSessions = Nil}.
+# Main starts in the HUD (windows, dock, recents); F2 switches to the
+# launcher grid and back.
+init env = {launch = "", attached = Nil, page = 0, selected = 0, active = 0, inner = AW.Frame 0 0 (Box Nil Nil) Nil "", appFailed = False, appCommands = Nil, logs = Nil, status = "Ready when you are", snap = 0, pane = PN.init, commands = Nil, layout = L.layout width height, focus = L.Tile 0, hover = L.None, inputActive = True, pointerX = 0, pointerY = 0, down = False, capture = L.None, wheel = 0, dragY = 0, dragScroll = 0, clock = "00:00", renderVersion = 0, device = P.init, hudMode = True, hud = Hud.requestConnProbe (Hud.init (L.layout width height)), hudSessions = Nil}.
 
 staticKey m = m.renderVersion + m.snap.
 staticView vp m = 0.

@@ -19,6 +19,11 @@ qos disk create data/qos-guishell.disk
 qos run
 ```
 
+Main starts in the HUD: installed apps in the dock on the left, each opening
+in a window of its own, with the open windows along the bottom and recents on
+the right. Keys go to the focused window. F2 switches to the launcher grid
+and back.
+
 Create the disk once. Reuse it on later launches to keep its contents. The
 SDK ships no desktop apps: each app is its own project, built with
 `qos build` and added with `qos disk add`, for example
