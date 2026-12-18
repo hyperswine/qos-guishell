@@ -6,6 +6,8 @@
 profile extbase.
 
 L = use "mods/shelllayout".
+Art = use "mods/shellart".
+UI = use "mods/interlock".
 S2 = use "mods/scene2d".
 AW = use "mods/appwire".
 List = use "std/list".
@@ -17,7 +19,7 @@ Bg = S2.Bg. Bga = S2.Bga. Fg = S2.Fg. Round = S2.Round.
 Center = S2.Center. Mid = S2.Mid. Shadow = S2.Shadow.
 
 # Pure effect commands drained by guishell.performEffects.
-HudCmd = Type (HLaunch Int String Int Int | HDeliver Int AW.Event | HResize Int Int Int | HClose Int | HProbeConn).
+HudCmd = Type (HLaunch Int String Int Int | HDeliver Int AW.Event | HResize Int Int Int | HClose Int | HProbeConn | HSwitch Int Int Int).
 
 # App-provided upper-left HUD control (label, AW.Key code to deliver on click).
 HudCtrl = Type (HudCtrl String Int).
@@ -28,7 +30,8 @@ defaultCtrls tileId =
     [HudCtrl "Menu" AW.keyR, HudCtrl "<" AW.keyBackspace, HudCtrl ">" AW.keyEnter]
   else Nil.
 defaultTabs tileId title =
-  if defaultCtrls tileId != Nil then [title] else Nil.
+  if title == "Editor" or title == "Files" then [title, "{title} 2"]
+  else if defaultCtrls tileId != Nil then [title] else Nil.
 
 # Wallpaper modes: starless Dust Mesh (default), Dust Mesh with green star, or plain opaque.
 Wallpaper = Type (WStarless | WStar | WPlain).
@@ -40,25 +43,25 @@ wallpaperLabel WStar = "Dust Mesh (Star)".
 wallpaperLabel WPlain = "Plain".
 
 # ---- Palette (Dust Mesh dark desktop + translucent/opaque HUD pills) ---------
-bgCanvas = (12, 24, 34).
+bgCanvas = (49, 106, 130).
 bgMeshA = (18, 36, 48).
 bgMeshB = (22, 46, 58).
 bgMeshStar = (160, 740, 520, 420).
-bgWinDark = (22, 32, 42).
-bgWinHeader = (28, 40, 52).
-bgPill = (18, 30, 42, 820).
-bgPillHot = (44, 72, 96, 920).
-bgPillAccent = (64, 150, 128, 920).
+bgWinDark = UI.surface.
+bgWinHeader = (67,140,146).
+bgPill = (76,146,157,900).
+bgPillHot = (124,222,220,940).
+bgPillAccent = (148,326,263,960).
 bgCloseHot = (760, 240, 260, 920).
 bgPillOpaque = (24, 38, 52).
 bgPillHotOpaque = (52, 82, 108).
 bgPillAccentOpaque = (58, 138, 118).
 bgCloseHotOpaque = (760, 240, 260).
-bordSubtle = (70, 102, 124).
-bordFocus = (280, 760, 620).
-ink = (935, 955, 975).
-dim = (560, 660, 740).
-accent = (320, 820, 660).
+bordSubtle = (163,283,270).
+bordFocus = (508,788,551).
+ink = UI.ink.
+dim = UI.muted.
+accent = UI.mint.
 warnDot = (860, 640, 240).
 
 emptyFrame = AW.Frame 0 0 (Box Nil Nil) Nil "".
@@ -162,7 +165,7 @@ applyConnStatus online label detail h =
 openWindow tileId title dirty h =
   id = h.nextId;
   b = L.hudDefaultWin h.layout (List.length h.windows);
-  win = {id = id, tileId = tileId, title = title, bounds = b, savedBounds = b, minimized = False, maximized = False, dirty = dirty, ctrls = defaultCtrls tileId, tabs = defaultTabs tileId title, activeTab = 0, frame = emptyFrame, failed = False, status = "Loading"};
+  win = {id = id, tileId = tileId, title = title, bounds = b, savedBounds = b, minimized = False, maximized = False, dirty = dirty, dirtySlots = [dirty, False], ctrls = defaultCtrls tileId, tabs = defaultTabs tileId title, activeTab = 0, frame = emptyFrame, failed = False, status = "Loading"};
   br = bodyRect h.layout win;
   recents = addRecent tileId title h.recents;
   d = clearDwell (clearCapture (dismissPopovers h));
@@ -182,14 +185,18 @@ selectTab winId idx h = case findWin winId h.windows of
   | Some w ->
       n = List.length w.tabs;
       if n <= 0 then h
-      else {h | windows = updateWin winId (fn x -> {x | activeTab = L.clamp 0 (n - 1) idx}) h.windows}.
+      else
+        target = L.clamp 0 (n - 1) idx;
+        if target == w.activeTab then h else
+        pushCmd (HSwitch winId w.activeTab target)
+          {h | windows = updateWin winId (fn x -> {x | activeTab = target, frame = emptyFrame, failed = False, status = "Loading"}) h.windows}.
 
 cycleOverflowTab winId h = case findWin winId h.windows of
     None -> h
   | Some w ->
       n = List.length w.tabs;
       if n <= 1 then h
-      else {h | windows = updateWin winId (fn x -> {x | activeTab = (x.activeTab + 1) % n}) h.windows}.
+      else selectTab winId ((w.activeTab + 1) % n) h.
 
 ctrlAt : Int -> (cs : List HudCtrl | measure cs) -> Option HudCtrl .
 ctrlAt i cs = case cs of
@@ -202,8 +209,25 @@ invokeWinCtrl winId idx h = case findWin winId h.windows of
       None -> h
     | Some (HudCtrl _ keyCode) -> pushCmd (HDeliver winId (AW.Key keyCode)) h.
 
+# Optional, human-readable status convention. Preserve opaque legacy statuses.
+tabInfo status =
+  if strIndexOf "Unsaved: " status == 0 then Some (9, True)
+  else if strIndexOf "Editing: " status == 0 then Some (9, False)
+  else if strIndexOf "Folder: " status == 0 then Some (8, False)
+  else if strIndexOf "File: " status == 0 then Some (6, False)
+  else None.
+withTabStatus w = case tabInfo w.status of
+    None -> w
+  | Some (prefix, dirty) ->
+      if w.tabs == Nil or String.len w.status <= prefix then w else
+      n = String.len w.status;
+      label = String.sub w.status prefix (n - prefix);
+      name = if label == "untitled" then "Draft {w.activeTab + 1}" else label;
+      flags = List.setAt w.activeTab dirty w.dirtySlots;
+      {w | dirtySlots = flags, dirty = List.any (fn flag -> flag) flags,
+           tabs = List.setAt w.activeTab (if dirty then "+ {name}" else name) w.tabs}.
 applyFrame winId frame h =
-  ws = updateWin winId (fn w -> {w | frame = frame, failed = False, status = frameStatus frame}) h.windows;
+  ws = updateWin winId (fn w -> withTabStatus {w | frame = frame, failed = False, status = frameStatus frame}) h.windows;
   {h | windows = ws}.
 
 applyError winId why h =
@@ -227,6 +251,16 @@ removeWin : Int -> (ws : List _ | measure ws) -> List _ .
 removeWin id ws = case ws of
     Nil -> Nil
   | w :: rest -> if w.id == id then rest else w :: removeWin id rest.
+
+# Windows are in painting order. Prefer the frontmost matching instance.
+latestWindow : String -> Int -> (ws : List _ | measure ws) -> Int .
+latestWindow tileId found ws = case ws of
+    Nil -> found
+  | w :: rest -> latestWindow tileId (if w.tileId == tileId then w.id else found) rest.
+restoreOrOpen tileId title h =
+  id = latestWindow tileId 0 h.windows;
+  if id == 0 then openWindow tileId title False h
+  else raiseWin id {h | recents = addRecent tileId title h.recents, closeGuard = 0}.
 
 raiseWin id h = case findWin id h.windows of
     None -> h
@@ -269,7 +303,7 @@ requestCloseWin id h = case findWin id h.windows of
   | Some w ->
       if w.dirty and h.closeGuard != id then
         d = clearDwell (clearCapture h);
-        {d | focused = id, closeGuard = id, hoverReveal = 0, keyReveal = 0}
+        {d | focused = id, closeGuard = id, hoverReveal = 0, keyReveal = id}
       else
         forceCloseWin id h.
 
@@ -327,7 +361,7 @@ hitAll h x y =
   | target -> target.
 
 hitPopovers l h x y =
-  if h.sysOpen and L.inside (L.hudSysPopover l) x y then hitSysItems l 0 5 x y
+  if h.sysOpen and L.inside (L.hudSysPopover l) x y then hitSysItems l 0 7 x y
   else if h.connOpen and L.inside (L.hudConnPopover l) x y then
     (if L.inside (L.hudConnRefreshBtn l) x y then L.HConnRefresh else L.HNone)
   else L.HNone.
@@ -363,7 +397,7 @@ hitOpenGo l n ws i x y = case ws of
       else hitOpenGo l n rest (i + 1) x y.
 
 hitDesktop l rs x y =
-  case hitShortcuts l 0 4 x y of
+  case hitShortcuts l 0 (L.hudPins l) x y of
     L.HNone ->
       if rs != Nil and L.inside (L.hudRecentsClearBtn l) x y then L.HRecentsClear
       else hitRecents l rs 0 x y
@@ -588,19 +622,19 @@ render h clock shortcuts =
   compact = L.hudCompact l;
   (baseEs, _) = S2.buildAtPos vp (wallpaperTree l h compact) 0 0 0;
   meshEs = if compact or h.wallpaper == WPlain then Nil else renderDustMesh vp l h 4;
-  scEs = if compact then Nil else renderShortcuts vp l h shortcuts 0 4 12;
+  scEs = if compact then Nil else renderShortcuts vp l h shortcuts 0 (L.hudPins l) 12;
   rcEs = if compact then Nil else renderRecents vp l h h.recents 12;
   winEs = renderWindows vp l h h.windows 40;
   badgesEs = renderBadges vp l clock h 860;
   islandEs = renderOpenIsland vp l h 900;
   popEs = renderPopovers vp l h 940;
-  List.append baseEs
+  Art.aligned l.h (List.append baseEs
     (List.append meshEs
       (List.append scEs
         (List.append rcEs
           (List.append winEs
             (List.append badgesEs
-              (List.append islandEs popEs)))))).
+              (List.append islandEs popEs))))))).
 
 wallpaperTree l h compact =
   Box [W l.w, H l.h, Bg bgCanvas, S2.Clip] Nil.
@@ -609,18 +643,13 @@ wallpaperTree l h compact =
 # optional green star focal accent in WStar mode).
 renderDustMesh vp l h d =
   cx = l.w / 2; cy = l.h / 2;
-  bw = L.max 80 (l.w * 28 / 100);
-  bh = L.max 60 (l.h * 26 / 100);
-  (e1, _) = S2.buildAtPos vp (Box [W bw, H bh, Round (L.px l 28), Bg bgMeshA, S2.Bord (28, 56, 68)] Nil) (cx - bw) (cy - bh / 2) d;
-  (e2, _) = S2.buildAtPos vp (Box [W bw, H bh, Round (L.px l 28), Bg bgMeshB, S2.Bord (34, 68, 82)] Nil) (cx - bw / 4) (cy - bh) (d + 1);
-  (e3, _) = S2.buildAtPos vp (Box [W (bw * 3 / 4), H (bh * 3 / 4), Round (L.px l 22), Bg bgMeshA, S2.Bord (32, 62, 74)] Nil) (cx + bw / 5) (cy + bh / 8) (d + 2);
   starEs = case h.wallpaper of
       WStar ->
         sr = L.px l 24;
         (se, _) = S2.buildAtPos vp (Box [W sr, H sr, Round (sr / 2), Bga bgMeshStar] Nil) (cx - sr / 2) (cy - sr / 2) (d + 3);
         se
     | other -> Nil;
-  List.append e1 (List.append e2 (List.append e3 starEs)).
+  List.append (Art.mesh vp) starEs.
 
 # Independent System HUD (top left, Interlock mark + clock) and Connections HUD (bottom left).
 renderBadges vp l clock h d =
@@ -630,9 +659,7 @@ renderBadges vp l clock h d =
   connHot = h.connOpen or h.hover == L.HConnBadge;
   sysNode = Box [Row, W sb.w, H sb.h, Pad (L.px l 10), Gap (L.px l 10), Round (L.px l 12),
                  pillFill h sysHot False, S2.Bord (if sysHot then bordFocus else bordSubtle), Mid] [
-    Box [W (L.px l 22), H (L.px l 22), Round (L.px l 6), Bg (220, 740, 560), Center, Mid] [
-      Lbl [Fs (L.px l 11), Fg bgCanvas] "QO"
-    ],
+    Box [W (L.px l 26), H (L.px l 24)] Nil,
     Box [Col, Gap (L.px l 2)] [
       Lbl [Fs (L.px l 12), Fg ink] "QOS MAIN",
       Lbl [Fs (L.px l 10), Fg dim] clock
@@ -645,7 +672,8 @@ renderBadges vp l clock h d =
   ];
   (sEs, _) = S2.buildAtPos vp sysNode sb.x sb.y d;
   (cEs, _) = S2.buildAtPos vp connNode cb.x cb.y (d + 2);
-  List.append sEs cEs.
+  badge = Art.mark vp (sb.x + L.px l 10) (sb.y + L.px l 9) (L.px l 26) (d + 6);
+  List.append badge (List.append sEs cEs).
 
 renderPopovers vp l h d =
   sysEs = if not h.sysOpen then Nil else
@@ -656,7 +684,9 @@ renderPopovers vp l h d =
       sysRow l h 1 "Surface: {(if h.opaqueChrome then "Opaque" else "Glass")}",
       sysRow l h 2 "Controls: {(if h.alwaysShowControls then "Always visible" else "Dwell / Ctrl")}",
       sysRow l h 3 "Clear Recents ({List.length h.recents})",
-      sysRow l h 4 "Home / Launcher"
+      sysRow l h 4 "Home / Launcher     F2",
+      sysRow l h 5 "Mobile preview     F3",
+      sysRow l h 6 "Panel preview     F4"
     ];
     (es, _) = S2.buildAtPos vp node p.x p.y d;
     es;
@@ -689,6 +719,13 @@ sysRow l h i label =
     Lbl [Fs (L.px l 11), Fg ink, S2.Ellip (L.max 40 (r.w - L.px l 16))] label
   ].
 
+icon title = case title of
+    "Terminal" -> ">_" | "Editor" -> "</>" | "Clock" -> "12" | "Files" -> "/"
+  | "Disk" -> "D" | "Logs" -> "..." | other -> String.sub title 0 1.
+iconColor title = case title of
+    "Files" -> (332,445,358) | "Disk" -> (325,293,438) | "Editor" -> (186,349,289)
+  | "Clock" -> (231,425,456) | "Logs" -> (398,348,227) | other -> (198,238,300).
+
 renderShortcuts : _ -> _ -> _ -> (xs : List (String, String) | measure xs) -> Int -> Int -> Int -> List _ .
 renderShortcuts vp l h xs i lim d = case xs of
     Nil -> Nil
@@ -698,7 +735,8 @@ renderShortcuts vp l h xs i lim d = case xs of
       hot = h.hover == L.HShortcut i;
       node = Box [Col, W r.w, H r.h, Pad (L.px l 6), Gap (L.px l 4), Round (L.px l 12),
                   pillFill h hot False, S2.Bord (if hot then bordFocus else bordSubtle), Center, Mid] [
-        Lbl [Fs (L.px l 16), Fg accent] (if String.len title > 0 then String.sub title 0 1 else "?"),
+        Box [Row, W (L.px l 30), H (L.px l 29), Round (L.px l 8), Bg (iconColor title), Center, Mid] [
+          Lbl [Fs (L.px l 14), Fg ink] (icon title)],
         Lbl [Fs (L.px l 10), Fg ink, S2.Ellip (L.max 16 (r.w - L.px l 8))] title
       ];
       (es, _) = S2.buildAtPos vp node r.x r.y d;
@@ -729,8 +767,8 @@ renderRecentItems vp l h rs i d = case rs of
       hot = h.hover == L.HRecent i;
       node = Box [Row, W r.w, H r.h, Pad (L.px l 8), Gap (L.px l 8), Round (L.px l 10),
                   pillFill h hot False, S2.Bord (if hot then bordFocus else bordSubtle), Mid] [
-        Box [W (L.px l 24), H (L.px l 24), Round (L.px l 6), Bg (38, 66, 86), Center, Mid] [
-          Lbl [Fs (L.px l 11), Fg accent] (if String.len title > 0 then String.sub title 0 1 else "?")
+        Box [W (L.px l 24), H (L.px l 24), Round (L.px l 6), Bg (iconColor title), Center, Mid] [
+          Lbl [Fs (L.px l 11), Fg ink] (icon title)
         ],
         Lbl [Fs (L.px l 11), Fg ink, S2.Ellip (L.max 24 (r.w - L.px l 46))] title
       ];
@@ -865,9 +903,9 @@ renderOpenIsland vp l h d =
     es.
 
 openIslandTree l h n isl =
-  Box [Row, W isl.w, H isl.h, Pad (L.px l 6), Gap (L.px l 6), Round (L.px l 14),
+  Box [Row, W isl.w, H isl.h, Pad (L.px l 5), Gap (L.px l 6), Round (L.px l 14),
        pillFill h False False, S2.Bord bordSubtle, Mid]
-    (Lbl [Fs (L.px l 11), Fg dim] "OPEN" :: openPills l h n h.windows 0).
+    (Box [W (L.px l 51), Mid] [Lbl [Fs (L.px l 11), Fg dim] "OPEN"] :: openPills l h n h.windows 0).
 
 openPills : _ -> _ -> Int -> (ws : List _ | measure ws) -> Int -> List _ .
 openPills l h n ws i = case ws of

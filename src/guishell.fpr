@@ -27,6 +27,9 @@ T = use "std/typedactor#b3:b8e351f5ef2258e73c33d6f0dd6c242c".
 MV = use "std/gameframe".
 Plug = use "mods/plug".
 Hud = use "hud".
+P = use "mods/shellprofiles".
+Art = use "mods/shellart".
+UI = use "mods/interlock".
 List = use "std/list".
 M = use "std/math".
 
@@ -148,7 +151,7 @@ diskTile id apps = case apps of
       if id == aid then Tile id name "Onboard .qa application" ti
       else diskTile id rest.
 
-init env = {launch = "", attached = Nil, page = 0, selected = 0, active = 0, inner = AW.Frame 0 0 (Box Nil Nil) Nil "", appFailed = False, appCommands = Nil, logs = Nil, status = "Ready when you are", snap = 0, pane = PN.init, commands = Nil, layout = L.layout width height, focus = L.Tile 0, hover = L.None, inputActive = True, pointerX = 0, pointerY = 0, down = False, capture = L.None, wheel = 0, dragY = 0, dragScroll = 0, clock = "00:00", renderVersion = 0, hudMode = False, hud = Hud.init (L.layout width height), hudSessions = Nil}.
+init env = {launch = "", attached = Nil, page = 0, selected = 0, active = 0, inner = AW.Frame 0 0 (Box Nil Nil) Nil "", appFailed = False, appCommands = Nil, logs = Nil, status = "Ready when you are", snap = 0, pane = PN.init, commands = Nil, layout = L.layout width height, focus = L.Tile 0, hover = L.None, inputActive = True, pointerX = 0, pointerY = 0, down = False, capture = L.None, wheel = 0, dragY = 0, dragScroll = 0, clock = "00:00", renderVersion = 0, device = P.init, hudMode = False, hud = Hud.init (L.layout width height), hudSessions = Nil}.
 
 staticKey m = m.renderVersion + m.snap.
 staticView vp m = 0.
@@ -169,7 +172,7 @@ update me env event m =
 
 visualKey m = ((m.page, m.selected, m.active, (if m.active > 0 then frameKey m.inner else (0, Box Nil Nil, Nil, "")),
   m.appFailed, m.status), (m.pane.phase, m.pane.rows, m.pane.metrics, m.pane.scroll,
-  m.layout, m.focus, m.hover, m.inputActive, m.clock), (m.hudMode, Hud.visualKey m.hud)).
+  m.layout, m.focus, m.hover, m.inputActive, m.clock), (m.hudMode, Hud.visualKey m.hud, m.device.surface, m.device.app, m.device.page, m.device.landscape, P.status m.device, m.device.samples, m.device.missed)).
 # Transport revisions acknowledge messages, not pixels. Dynamic slot values
 # and child status remain part of the visible key even when the tree is shared.
 frameKey (AW.Frame sid revision tree vals status) = (sid, tree, vals, status).
@@ -189,10 +192,12 @@ pureUpdate env (MV.EKey 16) m | m.active == 0 and not m.hudMode and m.inputActiv
 pureUpdate env (MV.EKey k) m = (key env k m, Nil).
 pureUpdate env (MV.EResize w h) m = (resize env w h m, Nil).
 pureUpdate env (MV.EWheel dy dx) m = (wheel env dy dx m, Nil).
+pureUpdate env MV.ETick m | m.device.surface != P.Desktop and not m.device.app = (m, Nil).
 pureUpdate env MV.ETick m = if m.hudMode then ({m | hud = Hud.onTick 100 m.hud}, Nil) else (if m.active > 0 and not m.appFailed and m.inputActive then {m | appCommands = [AP.Deliver AW.Tick]} else paneUpdate PN.Tick m, Nil).
 pureUpdate env (MV.EMsg "quit" _) m = (m, [MV.MQuit]).
 pureUpdate env (MV.EMsg tag body) m = case PJ.decode tag body of
     Err why -> (m, Nil)
+  | Ok (PN.Complete gen 3 reply) -> ({m | device = P.accept gen reply m.device}, Nil)
   | Ok msg ->
       next = paneUpdate msg m;
       failed = case next.pane.phase of PN.Failed why -> True | other -> False;
@@ -216,10 +221,15 @@ performEffects me env m =
   hudDone = hudEffects me env {applied | hud = Hud.clearCmds applied.hud} applied.hud.cmds;
   needClock = m.active == 0 - 1 or m.hudMode;
   seconds = if needClock then Sys.uptimeMs Unit / 1000 else 0;
-  clock = if needClock then "{AK.pad2 (seconds / 60 % 60)}:{AK.pad2 (seconds % 60)}" else hudDone.clock;
+  clock = if m.active == 0 - 1 then "{AK.pad2 (seconds / 60 % 60)}:{AK.pad2 (seconds % 60)}" else if needClock then "{AK.pad2 (seconds / 3600 % 24)}:{AK.pad2 (seconds / 60 % 60)}" else hudDone.clock;
   cleared = {hudDone | commands = Nil, appCommands = Nil, logs = Nil, clock = clock};
-  case PJ.run me jobs applied.commands of
-      Ok u -> (cleared, Nil)
+  p = cleared.device;
+  poll = p.live and p.surface != P.Desktop and seconds >= p.nextRead;
+  gen = p.sequence + 1;
+  cmds = if poll then cat applied.commands [PN.Fetch gen 3] else applied.commands;
+  sampled = if poll then {cleared | device = {p | sequence = gen, nextRead = seconds + 2, missed = L.min 3 (p.missed + 1)}} else cleared;
+  case PJ.run me jobs cmds of
+      Ok u -> (sampled, Nil)
     | Err why -> (paneUpdate (PN.Complete m.pane.generation m.pane.source (Err why)) cleared, Nil).
 
 # Pure recursive input policy. A click commits on release over its captured
@@ -228,19 +238,93 @@ resize env w h m = if not (L.valid w h) then m else
   l = L.layout w h;
   r = L.pane l;
   next = paneUpdate (PN.Resize r.w r.h (L.px l 16) (L.px l 26)) m;
-  {next | layout = l, hud = Hud.onResize w h m.hud, page = m.selected / l.capacity, down = False, capture = L.None, hover = L.None, wheel = 0,
-    appCommands = [AP.Resize w l.footer]}.
+  sized = {next | device = P.cancel {m.device | page = 0}, layout = l, hud = Hud.onResize w h (if m.device.app then Hud.onCancel m.hud else m.hud), page = m.selected / l.capacity, down = False, capture = L.None, hover = L.None, wheel = 0,
+    appCommands = [AP.Resize w l.footer]};
+  if sized.device.app then sizeFocused sized else sized.
 
 key : unsafe _ -> _ -> _ -> _ .
 key env k m = routeInput env (SI.decode k) m.
 
+# One focused session across presentations. A preview never edits desktop bounds.
+deviceSize m =
+  if m.device.app then P.body (P.bounds m.layout m.device)
+  else case Hud.findWin m.hud.focused m.hud.windows of
+    Some w -> Hud.bodyRect m.layout w
+  | None -> L.rect 0 0 1 1.
+sizeFocused m =
+  br = deviceSize m;
+  id = m.hud.focused;
+  if id <= 0 then m else {m | hud = Hud.pushCmd (Hud.HResize id br.w br.h) m.hud}.
+deviceHome m =
+  id = m.hud.focused;
+  parked = if id <= 0 then m.hud else Hud.pushCmd (Hud.HDeliver id (AW.Focus False)) (Hud.onCancel m.hud);
+  next = {m | device = P.cancel {m.device | app = False}, hud = parked};
+  if m.device.app then sizeFocused next else next.
+changeSurface mode m =
+  homeState = deviceHome m;
+  d = P.choose mode homeState.device;
+  h = homeState.hud;
+  back = if mode == P.Desktop and h.focused > 0 then Hud.pushCmd (Hud.HDeliver h.focused (AW.Focus True)) h else h;
+  {homeState | hudMode = True, hud = back, device = {d | sequence = d.sequence + 1, nextRead = 0}, commands = [PN.Cancel]}.
+deviceOpen entries i m = case Hud.recentAt i entries of
+    None -> m
+  | Some (tid,title) ->
+      h = Hud.restoreOrOpen tid title m.hud;
+      next = sizeFocused {m | hud = h, device = {m.device | app = True}};
+      {next | hud = Hud.pushCmd (Hud.HDeliver h.focused (AW.Focus True)) next.hud}.
+deviceEvent ev m = {m | hud = Hud.pushCmd (Hud.HDeliver m.hud.focused ev) m.hud}.
+deviceAction env action m =
+  (q, tiles, mt, jobs, sessions) = env;
+  apps = hudShortcuts tiles;
+  p = m.device;
+  r = P.bounds m.layout p;
+  case action of
+    P.Exit -> changeSurface P.Desktop m
+  | P.Back -> if p.app then deviceHome m else changeSurface P.Desktop m
+  | P.Rotate -> {m | device = {p | landscape = not p.landscape, page = 0}}
+  | P.Instrument -> changeSurface P.Panel m
+  | P.Source -> {m | device = P.toggle p, commands = [PN.Cancel]}
+  | P.Next -> {m | device = P.turn r (count apps) 1 p}
+  | P.Previous -> {m | device = P.turn r (count apps) (0 - 1) p}
+  | P.Launch i -> deviceOpen apps (p.page * P.capacity r + i) m
+  | P.Recent i -> deviceOpen m.hud.recents i m
+  | P.Slot i -> {m | hud = Hud.selectTab m.hud.focused i m.hud}
+  | other -> m.
+touch env phase x y m =
+  p = m.device;
+  r = P.bounds m.layout p;
+  br = P.body r;
+  hit = P.hit r p x y;
+  captured = if phase == 1 then hit else p.capture;
+  next = if phase == 1 then {p | capture = hit, x = x, y = y, swiped = False}
+         else if phase == 2 then P.cancel p else {p | swiped = p.swiped or P.swipe x y p != 0};
+  moved = {m | device = next};
+  delta = P.swipe x y p;
+  if captured == P.Content then deviceEvent (AW.Pointer (x - br.x) (y - br.y) (if phase == 2 then 0 else 1)) moved
+  else if phase != 2 then moved
+  else if p.surface == P.Mobile and not p.app and delta != 0 and p.capture != P.Outside then
+    deviceAction env (if delta > 0 then P.Next else P.Previous) moved
+  else if not p.swiped and hit == captured then deviceAction env hit moved else moved.
+deviceInput env ev m = case ev of
+    SI.Down x y -> touch env 1 x y m
+  | SI.Move x y -> touch env 0 x y m
+  | SI.Up x y -> touch env 2 x y m
+  | SI.Key k -> if k == 1 or k == 60 then deviceAction env P.Back m
+      else if m.device.app then {m | hud = Hud.onKey k m.hud}
+      else if k == 105 then deviceAction env P.Previous m
+      else if k == 106 then deviceAction env P.Next m else m
+  | other -> m.
+
 routeInput : unsafe _ -> _ -> _ -> _ .
 routeInput env (SI.Focus active) m =
-  {m | inputActive = active, hud = Hud.onFocus active m.hud, down = False, capture = L.None, hover = L.None, wheel = 0,
+  {m | device = P.cancel m.device, inputActive = active, hud = Hud.onFocus active m.hud, down = False, capture = L.None, hover = L.None, wheel = 0,
        appCommands = (if m.active > 0 and not m.appFailed then [AP.Deliver (AW.Focus active)] else Nil)}.
-routeInput env SI.Cancel m = {m | hud = Hud.onCancel m.hud, down = False, capture = L.None, hover = L.None,
+routeInput env SI.Cancel m = {m | device = P.cancel m.device, hud = Hud.onCancel m.hud, down = False, capture = L.None, hover = L.None,
   appCommands = (if m.active > 0 and not m.appFailed then [AP.Deliver AW.Cancel] else Nil)}.
 routeInput env ev m | not m.inputActive = m.
+routeInput env (SI.Key 61) m | m.hudMode = changeSurface P.Mobile m.
+routeInput env (SI.Key 62) m | m.hudMode = changeSurface P.Panel m.
+routeInput env ev m | m.device.surface != P.Desktop = deviceInput env ev m.
 routeInput env (SI.ModCtrl held) m = if m.hudMode then {m | hud = Hud.onCtrl held m.hud} else m.
 routeInput env (SI.Move x y) m = if m.hudMode then {m | pointerX = x, pointerY = y, hud = Hud.onMove x y m.hud} else pointerEvent env 0 x y m.
 routeInput env (SI.Down x y) m = if m.hudMode then {m | pointerX = x, pointerY = y, hud = Hud.onDown x y m.hud} else pointerEvent env 1 x y m.
@@ -252,13 +336,15 @@ routeInput env (SI.Up x y) m | m.hudMode =
   if not clicked then {m | pointerX = x, pointerY = y, hud = h1}
   else case target of
     L.HLauncher -> {m | pointerX = x, pointerY = y, hudMode = False, hud = Hud.dismissPopovers h1}
+  | L.HSysItem 5 -> changeSurface P.Mobile m
+  | L.HSysItem 6 -> changeSurface P.Panel m
   | L.HSysItem 4 -> {m | pointerX = x, pointerY = y, hudMode = False, hud = Hud.dismissPopovers h1}
   | L.HShortcut i -> (case Hud.recentAt i (hudShortcuts tiles) of
       None -> {m | pointerX = x, pointerY = y, hud = h1}
-    | Some (tid, title) -> {m | pointerX = x, pointerY = y, hud = Hud.openWindow tid title False h1})
+    | Some (tid, title) -> {m | pointerX = x, pointerY = y, hud = Hud.restoreOrOpen tid title h1})
   | L.HRecent i -> (case Hud.recentAt i m.hud.recents of
       None -> {m | pointerX = x, pointerY = y, hud = h1}
-    | Some (tid, title) -> {m | pointerX = x, pointerY = y, hud = Hud.openWindow tid title False h1})
+    | Some (tid, title) -> {m | pointerX = x, pointerY = y, hud = Hud.restoreOrOpen tid title h1})
   | other -> {m | pointerX = x, pointerY = y, hud = h1}.
 routeInput env (SI.Up x y) m = pointerEvent env 2 x y m.
 routeInput env (SI.Key k) m | m.hudMode =
@@ -366,6 +452,7 @@ pointerContent env x y buttons m =
     {m | appCommands = [AP.Deliver (AW.Pointer x y buttons)]}
   else m.
 wheel env dy dx m = if not m.inputActive then m
+  else if m.device.surface != P.Desktop and not m.device.app then m
   else if m.hudMode then {m | hud = Hud.onWheel dy dx m.hud}
   else if m.focus != L.Content and m.focus != L.Scrollbar then m
   else if scrollable m.active then
@@ -439,14 +526,20 @@ findTileById target ts = case ts of
   | Tile id title hint ti :: rest ->
       if id == target then Some (Tile id title hint ti) else findTileById target rest.
 
-findHudSession : Int -> (ss : List _ | measure ss) -> Option _ .
-findHudSession id ss = case ss of
+# Sessions are per tab. Only the selected actor receives window input.
+hudSlot id h = case Hud.findWin id h.windows of Some w -> w.activeTab | None -> 0.
+findHudSession : Int -> Int -> (ss : List _ | measure ss) -> Option _ .
+findHudSession id slot ss = case ss of
     Nil -> None
-  | (wid, sess) :: rest -> if wid == id then Some sess else findHudSession id rest.
-dropHudSession : Int -> (ss : List _ | measure ss) -> List _ .
-dropHudSession id ss = case ss of
+  | (wid, idx, sess) :: rest -> if wid == id and idx == slot then Some sess else findHudSession id slot rest.
+closeHudSessions : unsafe _ -> Int -> (ss : List _ | measure ss) -> List _ .
+closeHudSessions me id ss = case ss of
     Nil -> Nil
-  | (wid, sess) :: rest -> if wid == id then dropHudSession id rest else (wid, sess) :: dropHudSession id rest.
+  | (wid, idx, sess) :: rest ->
+      if wid != id then (wid, idx, sess) :: closeHudSessions me id rest else
+      _ = AP.stop me sess;
+      _ = kill sess;
+      closeHudSessions me id rest.
 
 applyHudReply : unsafe _ -> _ -> _ -> _ .
 applyHudReply winId m reply = case reply of
@@ -462,8 +555,10 @@ applyHudReply winId m reply = case reply of
 hudStartSession : unsafe _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ .
 hudStartSession me ns st winId aid tab bw bh m =
   sess = spawn (AP.run me (Some ns) st bw bh);
-  next = {m | hudSessions = (winId, sess) :: dropHudSession winId m.hudSessions};
-  applyHudReply winId next (AP.call me sess (AP.OpenNamed aid tab)).
+  slot = hudSlot winId m.hud;
+  next = {m | hudSessions = (winId, slot, sess) :: m.hudSessions};
+  cmd = if slot == 1 and aid == "editor" then AP.OpenEditorTab tab else AP.OpenNamed aid tab;
+  applyHudReply winId next (AP.call me sess cmd).
 
 hudEffects : unsafe _ -> _ -> _ -> _ -> _ .
 hudEffects me env m Nil = m.
@@ -496,18 +591,26 @@ hudEffectOne me env m (Hud.HLaunch winId tileId bw bh) =
         {m | hud = Hud.applyError winId "Built-in shortcut (open from Home)" m.hud}
       else
         hudStartSession me ns st winId id ti bw bh m.
-hudEffectOne me env m (Hud.HDeliver winId ev) = case findHudSession winId m.hudSessions of
+hudEffectOne me env m (Hud.HDeliver winId ev) = case findHudSession winId (hudSlot winId m.hud) m.hudSessions of
     None -> m
   | Some sess -> applyHudReply winId m (AP.call me sess (AP.Deliver ev)).
-hudEffectOne me env m (Hud.HResize winId bw bh) = case findHudSession winId m.hudSessions of
+hudEffectOne me env m (Hud.HResize winId bw bh) = case findHudSession winId (hudSlot winId m.hud) m.hudSessions of
     None -> m
   | Some sess -> applyHudReply winId m (AP.call me sess (AP.Resize bw bh)).
-hudEffectOne me env m (Hud.HClose winId) = case findHudSession winId m.hudSessions of
+hudEffectOne me env m (Hud.HClose winId) =
+  {m | hudSessions = closeHudSessions me winId m.hudSessions}.
+hudEffectOne me env m (Hud.HSwitch winId old slot) = case Hud.findWin winId m.hud.windows of
     None -> m
-  | Some sess ->
-      _ = AP.stop me sess;
-      _ = kill sess;
-      {m | hudSessions = dropHudSession winId m.hudSessions}.
+  | Some w ->
+      _ = case findHudSession winId old m.hudSessions of
+          None -> Unit
+        | Some prev -> _ = AP.call me prev (AP.Deliver (AW.Focus False)); Unit;
+      br = if m.device.app then deviceSize m else Hud.bodyRect m.hud.layout w;
+      case findHudSession winId slot m.hudSessions of
+        None -> hudEffectOne me env m (Hud.HLaunch winId w.tileId br.w br.h)
+      | Some sess ->
+          _ = AP.call me sess (AP.Resize br.w br.h);
+          applyHudReply winId m (AP.call me sess (AP.Deliver (AW.Focus True))).
 hudEffectOne me env m Hud.HProbeConn =
   (q, tiles, mt, jobs, sessions) = env;
   QS.Qsys ns st vfs log apps = q;
@@ -595,10 +698,37 @@ builtinTree self ns mt m = sheet m "Welcome to QOS"
   [label m.layout "An actor system, written in FP-RISC." ink 20 (m.layout.content - 40),
    label m.layout "ARROWS select   ENTER open   TAB focus" accent 16 (m.layout.content - 40),
    label m.layout "Mouse or touch: press and release to open." accent 16 (m.layout.content - 40)].
+deviceView m apps =
+  p = m.device; l = m.layout;
+  vp = (l.w,l.h);
+  r = P.bounds l p;
+  background = S2.exent vp 0 0 l.w l.h 0 (35,70,81,1000);
+  content = if p.surface == P.Panel then P.panelView vp r p else
+    base = if not p.app then P.mobileHome vp r p m.clock apps m.hud.recents Hud.iconColor Hud.icon
+      else case Hud.findWin m.hud.focused m.hud.windows of
+        None -> Nil
+      | Some w ->
+          br = P.body r;
+          tree = Hud.windowBody l m.hud w br.w br.h;
+          (es, slots) = S2.buildAtPos vp (Box [W br.w,H br.h,S2.Clip] [tree]) br.x br.y 5;
+          vals = case w.frame of AW.Frame sid rev node vs status -> vs | other -> Nil;
+          tabs = if w.tabs == Nil then P.caption vp (L.rect r.x r.y r.w 48) 28 15 UI.forest w.title
+            else P.join (List.mapRange (fn i ->
+              title = List.getWithDefault "" i w.tabs;
+              pill = P.slot r i;
+              P.at vp pill 28 (Box [Row,W pill.w,H pill.h,Center,Mid] [
+                Box [Row,W (pill.w - 8),H 32,Round 16,Center,Mid,Bg (if w.activeTab == i then UI.surface else UI.paper)] [
+                  P.text 13 (if w.activeTab == i then UI.ink else UI.forest) (pill.w - 20) (if w.activeTab == i then "* {title}" else title)]])) 0 (count w.tabs - 1));
+          P.join [P.at vp r 2 (P.box r UI.paper 0 Nil), es, S2.dyns slots vals, tabs];
+    cat base (P.navigation vp r p.app);
+  Art.aligned l.h (background :: content).
+
 view self env vp m =
   (q, tiles, mt, jobs, sessions) = env;
   l = m.layout;
-  if m.hudMode then
+  if m.device.surface != P.Desktop then
+    (S2.sceneAt l.h Nil Nil, (deviceView m (hudShortcuts tiles), S2.camAt l.h), m.snap)
+  else if m.hudMode then
     (S2.sceneAt l.h Nil Nil, (Hud.render m.hud m.clock (hudShortcuts tiles), S2.camAt l.h), m.snap)
   else
     tree = if m.active == 0 then home tiles m else if m.active < 0 then builtin self env m else appTree m;
@@ -630,6 +760,12 @@ inputStep graphics self state = case T.take self of
 
 main : unsafe _ .
 main = run "qos-shell".
+
+# Configurable boot for dedicated display builds. Main keeps its Home entry.
+runSurface : unsafe _ -> _ -> _ -> _ .
+runSurface mode w h =
+  start = fn env -> changeSurface mode (init env);
+  runProgram "qos-shell" (MV.MApp start update staticKey staticView view done subs) w h.
 
 run : unsafe _ -> _ .
 run tag = runWith tag update.
