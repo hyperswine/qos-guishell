@@ -2,11 +2,11 @@
 
 The Main profile's graphical shell as a standalone QOS Portable SDK app.
 The shell uses the SDK's `mods/` import paths for shared QOS modules.
-SDK 0.8.0 supplies the compiler, runtime and graphics host.
+SDK 0.9.0 supplies the compiler, runtime and graphics host.
 
-On Apple Silicon, install the QOS Portable SDK 0.8.0 archive from the
-[desktop-v0.8.0 release](https://github.com/hyperswine/qos/releases/tag/desktop-v0.8.0) with
-`qosmeta install --archive /path/to/qos-portable-0.8.0-macos-arm64.tar.gz`.
+On Apple Silicon, install the QOS Portable SDK 0.9.0 archive from the
+[desktop-v0.9.0 release](https://github.com/hyperswine/qos/releases/tag/desktop-v0.9.0) with
+`qosmeta install --archive /path/to/qos-portable-0.9.0-macos-arm64.tar.gz`.
 Keep its `SHA256SUMS` beside it, or pass the archive digest with `--sha256`.
 This SDK uses Clang and `ld.lld` from your PATH.
 
