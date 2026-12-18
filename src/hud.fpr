@@ -27,7 +27,7 @@ defaultCtrls tileId =
   if strIndexOf "Editor" tileId >= 0 or strIndexOf "editor" tileId >= 0 then
     [HudCtrl "Menu" (AW.ctrl AW.keyO), HudCtrl "Out" (AW.ctrl AW.keyJ), HudCtrl "Save" (AW.ctrl AW.keyS)]
   else if strIndexOf "Files" tileId >= 0 or strIndexOf "browser" tileId >= 0 or strIndexOf "Browser" tileId >= 0 then
-    [HudCtrl "Menu" AW.keyR, HudCtrl "<" AW.keyBackspace, HudCtrl ">" AW.keyEnter]
+    [HudCtrl "Peek" AW.keySpace, HudCtrl "<" AW.keyBackspace, HudCtrl ">" AW.keyEnter]
   else Nil.
 defaultTabs tileId title =
   if title == "Editor" or title == "Files" then [title, "{title} 2"]
@@ -81,7 +81,7 @@ init l = {
   focused = 0,
   recents = Nil,
   profileId = "main",
-  wallpaper = WStarless,
+  wallMenu = None, wallpaper = WStarless,
   opaqueChrome = False,
   alwaysShowControls = False,
   sysOpen = False,
@@ -118,7 +118,7 @@ pushCmd c h = {h | cmds = List.append h.cmds [c]}.
 visualKey h = (
   (h.layout, h.focused, h.ctrlHeld, h.ctrlSuppressed, h.hoverReveal, h.keyReveal),
   (h.hover, h.closeGuard, h.inputActive, h.recents, winVisuals h.windows),
-  (h.wallpaper, h.opaqueChrome, h.alwaysShowControls, h.sysOpen, h.connOpen, h.connOnline, h.connLabel, h.connDetail, h.profileId)
+  ((h.wallpaper, h.wallMenu), h.opaqueChrome, h.alwaysShowControls, h.sysOpen, h.connOpen, h.connOnline, h.connLabel, h.connDetail, h.profileId)
 ).
 
 frameKey (AW.Frame sid rev tree vals status) = (sid, tree, vals, status).
@@ -140,7 +140,7 @@ clearDwell h = {h | dwellWin = 0, dwellElapsed = 0, dwellActive = False, dwellGe
 
 clearCapture h = {h | down = False, capture = L.HNone, dragWin = 0, dragKind = 0}.
 
-dismissPopovers h = {h | sysOpen = False, connOpen = False}.
+dismissPopovers h = {h | wallMenu = None, sysOpen = False, connOpen = False}.
 
 dismissAllReveals h =
   d = clearDwell (dismissPopovers h);
@@ -339,7 +339,7 @@ filterRecents allowFn rs = case rs of
 
 switchProfile newProfile h =
   if newProfile == h.profileId then h
-  else {h | profileId = newProfile, recents = Nil, sysOpen = False, connOpen = False}.
+  else {h | profileId = newProfile, recents = Nil, wallMenu = None, sysOpen = False, connOpen = False}.
 
 recentAt : Int -> (rs : List (String, String) | measure rs) -> Option (String, String) .
 recentAt i rs = case rs of
@@ -360,7 +360,19 @@ hitAll h x y =
       | target -> target)
   | target -> target.
 
-hitPopovers l h x y =
+onContext x y h =
+  if not h.inputActive or h.down or h.closeGuard != 0 then h else
+  d = dismissPopovers h;
+  if hitAll d x y != L.HNone then d else
+  {d | wallMenu = Some (L.hudWallpaper d.layout x y), hover = L.HNone}.
+
+hitPopovers l h x y = case h.wallMenu of
+    Some p -> if not (L.inside p x y) then L.HNone else
+      if L.inside (L.hudWallpaperRow l p 0) x y then L.HWallpaper 0 else
+      if L.inside (L.hudWallpaperRow l p 1) x y then L.HWallpaper 1 else
+      if L.inside (L.hudWallpaperRow l p 2) x y then L.HWallpaper 2 else L.HWallpaper 3
+  | None -> hitBadges l h x y.
+hitBadges l h x y =
   if h.sysOpen and L.inside (L.hudSysPopover l) x y then hitSysItems l 0 7 x y
   else if h.connOpen and L.inside (L.hudConnPopover l) x y then
     (if L.inside (L.hudConnRefreshBtn l) x y then L.HConnRefresh else L.HNone)
@@ -542,6 +554,7 @@ applyDrag x y st =
 isPopoverTarget t = case t of
     L.HSysBadge -> True
   | L.HConnBadge -> True
+  | L.HWallpaper _ -> True
   | L.HSysItem _ -> True
   | L.HConnRefresh -> True
   | other -> False.
@@ -594,6 +607,7 @@ onUp x y st =
   | L.HOpen id -> raiseWin id st2
   | L.HSysBadge -> toggleSysPopover st2
   | L.HConnBadge -> toggleConnPopover st2
+  | L.HWallpaper i -> if i == 3 then st2 else dismissPopovers {st2 | wallpaper = wallChoice i}
   | L.HSysItem 0 -> cycleWallpaper st2
   | L.HSysItem 1 -> toggleOpaqueChrome st2
   | L.HSysItem 2 -> toggleAlwaysShowControls st2
@@ -709,7 +723,24 @@ renderPopovers vp l h d =
     ];
     (es, _) = S2.buildAtPos vp node p.x p.y d;
     es;
-  List.append sysEs connEs.
+  case h.wallMenu of
+    None -> List.append sysEs connEs
+  | Some p ->
+    node = Box [Col, W p.w, H p.h, Pad (L.px l 10), Gap (L.px l 6), Round (L.px l 14),
+                pillFill h False False, Shadow, S2.Bord bordFocus] [
+      wallRow l h p 0, wallRow l h p 1, wallRow l h p 2
+    ];
+    (es, _) = S2.buildAtPos vp node p.x p.y d;
+    es.
+
+wallChoice i = if i == 0 then WStarless else if i == 1 then WStar else WPlain.
+wallRow l h p i =
+  r = L.hudWallpaperRow l p i;
+  choice = wallChoice i;
+  hot = h.hover == L.HWallpaper i;
+  Box [Row, W r.w, H r.h, Pad (L.px l 8), Round (L.px l 8), pillFill h hot (choice == h.wallpaper), Mid] [
+    Lbl [Fs (L.px l 12), Fg ink] "{if choice == h.wallpaper then "* " else "  "}{wallpaperLabel choice}"
+  ].
 
 sysRow l h i label =
   r = L.hudSysItem l i;

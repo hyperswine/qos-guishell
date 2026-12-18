@@ -167,7 +167,7 @@ subs m = [MV.STick 100, MV.SKeys].
 update : unsafe _ -> _ -> _ -> _ -> _ .
 update me env event m =
   (next, mvCmds) = pureUpdate env event m;
-  (doneModel, outCmds) = if mvCmds != Nil then (next, mvCmds) else performEffects me env next;
+  (doneModel, outCmds) = if mvCmds != Nil then ({next | hudSessions = closeHudSessions me (0 - 1) next.hudSessions}, mvCmds) else performEffects me env next;
   (reviseView m doneModel, outCmds).
 
 visualKey m = ((m.page, m.selected, m.active, (if m.active > 0 then frameKey m.inner else (0, Box Nil Nil, Nil, "")),
@@ -188,6 +188,7 @@ emitLog line m = {m | logs = cat m.logs [line]}.
 
 # Pure MVU transition: zero IO, zero IPC, zero clock reads.
 pureUpdate : unsafe _ -> _ -> _ -> _ .
+pureUpdate env (MV.EKey k) m | k == SI.closeBase = (m, [MV.MQuit]).
 pureUpdate env (MV.EKey 16) m | m.active == 0 and not m.hudMode and m.inputActive = (m, [MV.MQuit]).
 pureUpdate env (MV.EKey k) m = (key env k m, Nil).
 pureUpdate env (MV.EResize w h) m = (resize env w h m, Nil).
@@ -325,6 +326,7 @@ routeInput env ev m | not m.inputActive = m.
 routeInput env (SI.Key 61) m | m.hudMode = changeSurface P.Mobile m.
 routeInput env (SI.Key 62) m | m.hudMode = changeSurface P.Panel m.
 routeInput env ev m | m.device.surface != P.Desktop = deviceInput env ev m.
+routeInput env (SI.Context x y) m = if m.hudMode then {m | hud = Hud.onContext x y m.hud} else m.
 routeInput env (SI.ModCtrl held) m = if m.hudMode then {m | hud = Hud.onCtrl held m.hud} else m.
 routeInput env (SI.Move x y) m = if m.hudMode then {m | pointerX = x, pointerY = y, hud = Hud.onMove x y m.hud} else pointerEvent env 0 x y m.
 routeInput env (SI.Down x y) m = if m.hudMode then {m | pointerX = x, pointerY = y, hud = Hud.onDown x y m.hud} else pointerEvent env 1 x y m.
@@ -536,7 +538,7 @@ closeHudSessions : unsafe _ -> Int -> (ss : List _ | measure ss) -> List _ .
 closeHudSessions me id ss = case ss of
     Nil -> Nil
   | (wid, idx, sess) :: rest ->
-      if wid != id then (wid, idx, sess) :: closeHudSessions me id rest else
+      if id >= 0 and wid != id then (wid, idx, sess) :: closeHudSessions me id rest else
       _ = AP.stop me sess;
       _ = kill sess;
       closeHudSessions me id rest.
@@ -812,7 +814,7 @@ runSized me program q lifecycle tiles mt session dims =
   (policies, policyEndpoint) = CP.start me ns;
   (editorPolicies, editorPolicyEndpoint) = XP.start me ns;
   sessions = spawn (AP.runWithPolicies (Some policies) me (Some ns) st w layout.footer);
-  cfg = {env = (q, tiles, mt, jobs, sessions), mt = mt, tick = 333330, input = Some inp, render = frames};
+  cfg = {env = (q, tiles, mt, jobs, sessions), mt = mt, tick = 166667, input = Some inp, render = frames};
   app = withPort port program;
   _ = QS.ready lifecycle;
   result = MV.runRetainedResultWithin serviceBudgetMs me cfg app;
