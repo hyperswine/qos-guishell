@@ -74,7 +74,7 @@ hasSlash s i n =
   else hasSlash s (i + 1) n.
 
 # One url's bytes through the namespace (open, read, close) under one deadline.
-readUrl : unsafe _ -> _ -> String -> _ .
+readUrl : _ -> _ -> String -> _ .
 readUrl me ns url = case AC.deadlineAfter serviceBudgetMs of
     Err why -> Err why
   | Ok until -> case EC.openUntil until me ns url "read" of
@@ -87,7 +87,7 @@ readUrl me ns url = case AC.deadlineAfter serviceBudgetMs of
         | Ok other -> Err "{url} is not bytes"
         | Err why -> Err why.
 
-fileApps : unsafe _ -> _ -> _ .
+fileApps : _ -> _ -> _ .
 fileApps me ns = case readUrl me ns "/apps/" of
       Err why -> _ = Sys.logAt 1 "shell: /apps unavailable ({why})"; Nil
     | Ok listing -> fileTiles (AK.lines listing).
@@ -106,7 +106,7 @@ attachedAt url seen = case seen of
   | (u, aid, ti) :: rest -> if u == url then Ok (aid, ti) else attachedAt url rest.
 
 # Read the file and attach its QAR2 image; the manifest names the app.
-attachFile : unsafe _ -> _ -> String -> _ .
+attachFile : _ -> _ -> String -> _ .
 attachFile me ns url = case readUrl me ns url of
     Err why -> Err why
   | Ok bytes ->
@@ -118,7 +118,7 @@ attachFile me ns url = case readUrl me ns url of
         | Ok u -> _ = Sys.logAt 0 "shell: {url} ({aid}) -> table #{ti}"; Ok (aid, ti).
 
 # A pending launch (m.launch, a url) becomes an ordinary OpenNamed command.
-launchFile : unsafe _ -> _ -> _ -> _ .
+launchFile : _ -> _ -> _ -> _ .
 launchFile me env m = if m.launch == "" then m else
   (q, tiles, mt, jobs, sessions) = env;
   QS.Qsys ns st vfs log apps = q;
@@ -552,7 +552,7 @@ closeHudSessions me id ss = case ss of
       _ = kill sess;
       closeHudSessions me id rest.
 
-applyHudReply : unsafe _ -> _ -> _ -> _ .
+applyHudReply : _ -> _ -> _ -> _ .
 applyHudReply winId m reply = case reply of
     Err why ->
       _ = Sys.logAt 2 "shell hud app #{winId}: {why}";
@@ -563,7 +563,7 @@ applyHudReply winId m reply = case reply of
   | Ok other ->
       {m | hud = Hud.applyError winId "Invalid app session reply" m.hud}.
 
-hudStartSession : unsafe _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ .
+hudStartSession : _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ .
 hudStartSession me ns st winId aid tab bw bh m =
   sess = spawn (AP.run me (Some ns) st bw bh);
   slot = hudSlot winId m.hud;
@@ -812,13 +812,13 @@ runSurface mode w h =
 run : unsafe _ -> _ .
 run tag = runWith tag update.
 # Validation entries can wrap updates while sharing the real boot/lifecycle.
-runWith : unsafe _ -> _ -> _ .
+runWith : _ -> _ -> _ .
 runWith tag upd = runWindow tag upd 0 0.
-runWindow : unsafe _ -> _ -> _ -> _ -> _ .
+runWindow : _ -> _ -> _ -> _ -> _ .
 runWindow tag upd requestedW requestedH = runProgram tag (MV.MApp init upd staticKey staticView view done subs) requestedW requestedH.
 # A diagnostic entry is an ordinary MVU program over its own model. The
 # shell still owns the same boot, ports, deadlines and shutdown sequence.
-runProgram : unsafe _ -> _ -> _ -> _ -> _ .
+runProgram : _ -> _ -> _ -> _ -> _ .
 runProgram tag app requestedW requestedH =
   me = myself Unit;
   (q, lifecycle) = QS.bootManagedSized me requestedW requestedH;
@@ -829,7 +829,7 @@ runProgram tag app requestedW requestedH =
   case attached of
       Err why -> finishUnattached me lifecycle (Err "shell graphics: {why}")
     | Ok ep -> runAttached me app q lifecycle tiles mt ep.
-runAttached : unsafe _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ .
+runAttached : _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ .
 runAttached me app q lifecycle tiles mt attached =
   (graphics, ep) = EC.owner attached;
   calls = T.openSession me;
@@ -840,7 +840,7 @@ runAttached me app q lifecycle tiles mt attached =
   case dimsResult of
       Err why -> finishSession me lifecycle ep (Err "shell dimensions: {why}")
     | Ok dims -> runSized me app q lifecycle tiles mt ep dims.
-runSized : unsafe _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ .
+runSized : _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ .
 runSized me program q lifecycle tiles mt session dims =
   QS.Qsys ns st vfs log apps = q;
   (graphics, ep) = EC.owner session;
