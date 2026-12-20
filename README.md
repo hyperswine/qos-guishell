@@ -24,6 +24,18 @@ in a window of its own, with the open windows along the bottom and recents on
 the right. Keys go to the focused window. F2 switches to the launcher grid
 and back.
 
+Drag or resize a window all the way to any display edge. Maximizing uses
+the entire display. **Auto-hide HUD** is on by default. When a window
+overlaps Shortcuts, Recents, a badge or the Open bar, that group folds into
+a mint bar at the nearest display edge. Hover over the bar to reveal its
+controls. Move away to fold the group again. Hold Ctrl to reveal all groups.
+
+To make covered groups fade instead, click **QOS MAIN** in the top left
+and turn **Auto-hide HUD** off. If the menu is folded, hover over the top
+bar first. The shell remembers your choice on the current QOS disk, including
+an existing Off setting. If the menu shows “session only”, the change lasts
+until you quit.
+
 Create the disk once. Reuse it on later launches to keep its contents. The
 SDK ships no desktop apps: each app is its own project, built with
 `qos build` and added with `qos disk add`, for example
@@ -57,5 +69,8 @@ work=$(mktemp -d)
 qos build -f tests && qos run tests --disk "$work/main.disk"
 ```
 
-Expect `shell sessions: HOLDS`. An installed SDK predating the QOS legacy
+Expect `desktop edges: HOLDS` and `shell sessions: HOLDS`. The desktop checks
+cover dragging, resizing, maximizing, overlap opacity, auto-hide, hover
+and Ctrl targeting.
+An installed SDK predating the QOS legacy
 index cleanup may still log a missing `apps/index` at boot.

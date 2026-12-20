@@ -16,6 +16,8 @@ ST = use "mods/scrolltext".
 PN = use "mods/panemvu".
 PJ = use "mods/panejobs".
 AP = use "mods/appclient".
+Jobs = use "mods/appjobs".
+Policy = use "mods/policytext".
 CP = use "mods/apppolicy".
 XP = use "mods/editorpolicy".
 AW = use "mods/appwire".
@@ -154,7 +156,11 @@ diskTile id apps = case apps of
 
 # Main starts in the HUD (windows, dock, recents); F2 switches to the
 # launcher grid and back.
-init env = {launch = "", attached = Nil, page = 0, selected = 0, active = 0, inner = AW.Frame 0 0 (Box Nil Nil) Nil "", appFailed = False, appCommands = Nil, logs = Nil, status = "Ready when you are", snap = 0, pane = PN.init, commands = Nil, layout = L.layout width height, focus = L.Tile 0, hover = L.None, inputActive = True, pointerX = 0, pointerY = 0, down = False, capture = L.None, wheel = 0, dragY = 0, dragScroll = 0, clock = "00:00", renderVersion = 0, device = P.init, hudMode = True, hud = Hud.requestConnProbe (Hud.init (L.layout width height)), hudSessions = Nil}.
+initialHud env =
+  (q, tiles, mt, jobs, sessions) = env;
+  h = Hud.init (L.layout width height);
+  Hud.requestConnProbe (Hud.pushCmd Hud.HLoadPrefs {h | shortcutCount = count (hudShortcuts tiles)}).
+init env = {launch = "", attached = Nil, page = 0, selected = 0, active = 0, inner = AW.Frame 0 0 (Box Nil Nil) Nil "", appFailed = False, appCommands = Nil, logs = Nil, status = "Ready when you are", snap = 0, pane = PN.init, commands = Nil, layout = L.layout width height, focus = L.Tile 0, hover = L.None, inputActive = True, pointerX = 0, pointerY = 0, down = False, capture = L.None, wheel = 0, dragY = 0, dragScroll = 0, clock = "00:00", renderVersion = 0, device = P.init, hudMode = True, hud = initialHud env, hudSessions = Nil}.
 
 staticKey m = m.renderVersion + m.snap.
 staticView vp m = 0.
@@ -570,6 +576,18 @@ hudEffects me env m (cmd :: rest) =
   next = hudEffectOne me env m cmd;
   hudEffects me env next rest.
 
+# Same revision-checked preference service as disk apps. Missing settings
+# keep auto-hide enabled. A failed save affects this session only.
+shellPrefId = "qos-guishell".
+prefText rev enabled = "revision={rev} autoHideHud={if enabled then 1 else 0}".
+parsePrefs text = case Policy.fields ["revision=", "autoHideHud="] (Policy.tokens text 0) of
+    Ok [rev,flag] -> if flag == 0 or flag == 1 then Ok (rev, flag == 1) else Err "unknown auto-hide value"
+  | other -> Err "invalid desktop preferences".
+prefFailure why m =
+  _ = Sys.logAt 1 "shell: desktop preferences: {why}";
+  h = m.hud;
+  {m | hud = {h | prefUnsaved = True}}.
+
 hudEffectOne : unsafe _ -> _ -> _ -> _ -> _ .
 hudEffectOne me env m (Hud.HLaunch winId tileId bw bh) =
   (q, tiles, mt, jobs, sessions) = env;
@@ -615,6 +633,26 @@ hudEffectOne me env m (Hud.HSwitch winId old slot) = case Hud.findWin winId m.hu
       | Some sess ->
           _ = AP.call me sess (AP.Resize br.w br.h);
           applyHudReply winId m (AP.call me sess (AP.Deliver (AW.Focus True))).
+hudEffectOne me env m Hud.HLoadPrefs =
+  (q, tiles, mt, jobs, sessions) = env;
+  QS.Qsys ns st vfs log apps = q;
+  h = m.hud;
+  case Jobs.loadPreferences me (Some ns) shellPrefId of
+    Ok AW.StoreMissing -> m
+  | Ok (AW.StoreValue text) -> (case parsePrefs text of
+      Ok (rev,enabled) -> {m | hud = {h | autoHide = enabled, prefRevision = rev, prefUnsaved = False}}
+    | Err why -> prefFailure why m)
+  | Err why -> prefFailure why m
+  | other -> prefFailure "unexpected load reply" m.
+hudEffectOne me env m Hud.HSavePrefs =
+  (q, tiles, mt, jobs, sessions) = env;
+  QS.Qsys ns st vfs log apps = q;
+  h = m.hud;
+  rev = h.prefRevision + 1;
+  case Jobs.savePreferences me (Some ns) shellPrefId (prefText rev h.autoHide) of
+    Ok AW.StoreSaved -> {m | hud = {h | prefRevision = rev, prefUnsaved = False}}
+  | Err why -> prefFailure why m
+  | other -> prefFailure "unexpected save reply" m.
 hudEffectOne me env m Hud.HProbeConn =
   (q, tiles, mt, jobs, sessions) = env;
   QS.Qsys ns st vfs log apps = q;

@@ -2,10 +2,11 @@
 # action-row state machine, and scene2d view.
 # Implements Slices 1 & 2 of qos/docs/2026-12-14-MAIN-GUI-SHELL-HUD-INTENT.md with
 # pure HudCmd effects for per-window live appclient sessions and connection probes.
-# All layout coordinates and hit-tests come from mods/shelllayout.
+# mods/shelllayout supplies widget geometry. The desktop owns window placement.
 profile extbase.
 
 L = use "mods/shelllayout".
+Fold = use "hudfold".
 Art = use "mods/shellart".
 UI = use "mods/interlock".
 S2 = use "mods/scene2d".
@@ -19,7 +20,7 @@ Bg = S2.Bg. Bga = S2.Bga. Fg = S2.Fg. Round = S2.Round.
 Center = S2.Center. Mid = S2.Mid. Shadow = S2.Shadow.
 
 # Pure effect commands drained by guishell.performEffects.
-HudCmd = Type (HLaunch Int String Int Int | HDeliver Int AW.Event | HResize Int Int Int | HClose Int | HProbeConn | HSwitch Int Int Int).
+HudCmd = Type (HLaunch Int String Int Int | HDeliver Int AW.Event | HResize Int Int Int | HClose Int | HProbeConn | HLoadPrefs | HSavePrefs | HSwitch Int Int Int).
 
 # App-provided upper-left HUD control (label, AW.Key code to deliver on click).
 HudCtrl = Type (HudCtrl String Int).
@@ -81,6 +82,11 @@ init l = {
   profileId = "main",
   wallMenu = None, wallpaper = WStarless,
   opaqueChrome = False,
+  shortcutCount = 6,
+  autoHide = True,
+  prefRevision = 0,
+  prefUnsaved = False,
+  peek = Fold.Away,
   alwaysShowControls = False,
   sysOpen = False,
   connOpen = False,
@@ -116,7 +122,7 @@ pushCmd c h = {h | cmds = List.append h.cmds [c]}.
 visualKey h = (
   (h.layout, h.focused, h.ctrlHeld, h.ctrlSuppressed, h.hoverReveal, h.keyReveal),
   (h.hover, h.closeGuard, h.inputActive, h.recents, winVisuals h.windows),
-  ((h.wallpaper, h.wallMenu), h.opaqueChrome, h.alwaysShowControls, h.sysOpen, h.connOpen, h.connOnline, h.connLabel, h.connDetail, h.profileId)
+  ((h.wallpaper, h.wallMenu, h.autoHide, h.prefUnsaved, h.peek), h.opaqueChrome, h.alwaysShowControls, h.sysOpen, h.connOpen, h.connOnline, h.connLabel, h.connDetail, h.profileId)
 ).
 
 frameKey (AW.Frame sid rev tree vals status) = (sid, tree, vals, status).
@@ -136,7 +142,7 @@ isRevealed h winId =
 
 clearDwell h = {h | dwellWin = 0, dwellElapsed = 0, dwellActive = False, dwellGen = h.dwellGen + 1}.
 
-clearCapture h = {h | down = False, capture = L.HNone, dragWin = 0, dragKind = 0}.
+clearCapture h = {h | peek = Fold.Away, down = False, capture = L.HNone, dragWin = 0, dragKind = 0}.
 
 dismissPopovers h = {h | wallMenu = None, sysOpen = False, connOpen = False}.
 
@@ -145,6 +151,7 @@ dismissAllReveals h =
   {d | hoverReveal = 0, keyReveal = 0, ctrlSuppressed = h.ctrlHeld, closeGuard = 0}.
 
 cycleWallpaper h = {h | wallpaper = nextWallpaper h.wallpaper}.
+toggleAutoHide h = pushCmd HSavePrefs {h | autoHide = not h.autoHide, peek = Fold.Away}.
 toggleOpaqueChrome h = {h | opaqueChrome = not h.opaqueChrome}.
 toggleAlwaysShowControls h = {h | alwaysShowControls = not h.alwaysShowControls}.
 toggleSysPopover h =
@@ -160,9 +167,17 @@ applyConnStatus online label detail h =
   {h | connOnline = online, connLabel = clipStr 40 label, connDetail = clipStr 64 detail}.
 
 # ---- Window operations -------------------------------------------------------
+# Reserve the dock margins only for initial placement. Windows can then
+# use the entire display, including the space behind every HUD island.
+desktopBounds l = L.rect 0 0 l.w l.h.
+fitWindow l r =
+  w = L.clamp (L.min l.w (L.hudMinW l)) l.w r.w;
+  h = L.clamp (L.min l.h (L.hudMinH l)) l.h r.h;
+  L.rect (L.clamp 0 (l.w - w) r.x) (L.clamp 0 (l.h - h) r.y) w h.
+
 openWindow tileId title dirty h =
   id = h.nextId;
-  b = L.hudDefaultWin h.layout (List.length h.windows);
+  b = fitWindow h.layout (L.hudDefaultWin h.layout (List.length h.windows));
   win = {id = id, tileId = tileId, title = title, bounds = b, savedBounds = b, minimized = False, maximized = False, dirty = dirty, dirtySlots = [dirty, False], ctrls = Nil, tabs = Nil, activeTab = 0, frame = emptyFrame, failed = False, status = "Loading"};
   br = bodyRect h.layout win;
   recents = addRecent tileId title h.recents;
@@ -297,8 +312,8 @@ minimizeWin id h =
 toggleMaximizeWin id h =
   l = h.layout;
   ws = updateWin id (fn w ->
-    if w.maximized then {w | maximized = False, bounds = L.hudClampWin l w.savedBounds}
-    else {w | maximized = True, savedBounds = w.bounds, bounds = L.hudMaxBounds l}) h.windows;
+    if w.maximized then {w | maximized = False, bounds = fitWindow l w.savedBounds}
+    else {w | maximized = True, savedBounds = w.bounds, bounds = desktopBounds l}) h.windows;
   d = clearDwell (clearCapture h);
   h1 = {d | windows = ws, focused = id};
   case findWin id ws of
@@ -354,24 +369,49 @@ recentAt i rs = case rs of
     Nil -> None
   | r :: rest -> if i == 0 then Some r else recentAt (i - 1) rest.
 
-# ---- Hit testing (popovers, badges, Open island, windows top-down, desktop) --
+# A faded overlay passes input through to the window under the pointer.
+# Hold Ctrl to bring the HUD back, including over a maximized app.
+# Hit testing a folded part never targets its old location. Its handle
+# and the path from there to a revealed control consume pointer input.
+hitThrough h win x y =
+  if h.autoHide and not (Fold.raised h) then
+    if Fold.atBar h x y != Fold.Away then L.HNone
+    else (case hitOverlay h.layout h x y of
+      L.HNone -> if h.peek != Fold.Away and L.inside (Fold.travel h h.peek) x y then L.HNone else win
+    | target -> target)
+  else if win != L.HNone and not (Fold.raised h) then win
+  else (case hitOverlay h.layout h x y of L.HNone -> win | target -> target).
 hitAll h x y =
   l = h.layout;
   case hitPopovers l h x y of
     L.HNone ->
-      if L.inside (L.hudSystemBadge l) x y then L.HSysBadge
-      else if L.inside (L.hudConnBadge l) x y then L.HConnBadge
-      else (case hitOpenIsland l h.windows x y of
-        L.HNone -> (case hitWindowsTopFirst h (revList Nil h.windows) x y of
-          L.HNone -> if L.hudCompact l then L.HNone else hitDesktop l h.recents x y
-        | target -> target)
-      | target -> target)
+      win = hitWindowsTopFirst h (revList Nil h.windows) x y;
+      hitThrough h win x y
   | target -> target.
+
+hitOverlay l h x y =
+  if L.inside (L.hudSystemBadge l) x y and not (Fold.hidden h Fold.SystemBadge) then L.HSysBadge
+  else if L.inside (L.hudConnBadge l) x y and not (Fold.hidden h Fold.Connections) then L.HConnBadge
+  else case (if Fold.hidden h Fold.OpenBar then L.HNone else hitOpenIsland l h.windows x y) of
+    L.HNone -> if L.hudCompact l then L.HNone else hitDesktop l h x y
+  | target -> target.
+
+# The eighth row fits the same menu on short desktop surfaces too.
+sysRowH l = L.clamp (L.px l 18) (L.px l 32)
+  ((l.h - (L.hudSysPopover l).y - L.px l 20 - 7 * L.px l 6) / 8).
+sysPanel l =
+  p = L.hudSysPopover l;
+  h = 2 * L.px l 10 + 8 * sysRowH l + 7 * L.px l 6;
+  L.rect p.x (L.max 0 (L.min p.y (l.h - h))) p.w h.
+sysItem l i =
+  p = sysPanel l;
+  pad = L.px l 10;
+  L.rect (p.x + pad) (p.y + pad + i * (sysRowH l + L.px l 6)) (p.w - 2 * pad) (sysRowH l).
 
 onContext x y h =
   if not h.inputActive or h.down or h.closeGuard != 0 then h else
   d = dismissPopovers h;
-  if hitAll d x y != L.HNone then d else
+  if Fold.atBar d x y != Fold.Away or hitAll d x y != L.HNone then d else
   {d | wallMenu = Some (L.hudWallpaper d.layout x y), hover = L.HNone}.
 
 hitPopovers l h x y = case h.wallMenu of
@@ -381,14 +421,14 @@ hitPopovers l h x y = case h.wallMenu of
       if L.inside (L.hudWallpaperRow l p 2) x y then L.HWallpaper 2 else L.HWallpaper 3
   | None -> hitBadges l h x y.
 hitBadges l h x y =
-  if h.sysOpen and L.inside (L.hudSysPopover l) x y then hitSysItems l 0 7 x y
+  if h.sysOpen and L.inside (sysPanel l) x y then hitSysItems l 0 8 x y
   else if h.connOpen and L.inside (L.hudConnPopover l) x y then
     (if L.inside (L.hudConnRefreshBtn l) x y then L.HConnRefresh else L.HNone)
   else L.HNone.
 
 hitSysItems : _ -> Int -> (rem : Int | measure rem) -> Int -> Int -> L.HudTarget .
 hitSysItems l i rem x y = if rem <= 0 then L.HNone else
-  if L.inside (L.hudSysItem l i) x y then L.HSysItem i
+  if L.inside (sysItem l i) x y then L.HSysItem i
   else hitSysItems l (i + 1) (rem - 1) x y.
 
 revList : List a -> (xs : List a | measure xs) -> List a .
@@ -416,10 +456,12 @@ hitOpenGo l n ws i x y = case ws of
       if L.inside (L.hudOpenItem l n i) x y then L.HOpen w.id
       else hitOpenGo l n rest (i + 1) x y.
 
-hitDesktop l rs x y =
-  case hitShortcuts l 0 (L.hudPins l) x y of
+hitDesktop l h x y =
+  rs = h.recents;
+  case (if Fold.hidden h Fold.Shortcuts then L.HNone else hitShortcuts l 0 (Fold.pins h) x y) of
     L.HNone ->
-      if rs != Nil and L.inside (L.hudRecentsClearBtn l) x y then L.HRecentsClear
+      if Fold.hidden h Fold.Recents then L.HNone
+      else if rs != Nil and L.inside (L.hudRecentsClearBtn l) x y then L.HRecentsClear
       else hitRecents l rs 0 x y
   | target -> target.
 
@@ -454,8 +496,8 @@ clampAll : _ -> (ws : List _ | measure ws) -> List _ .
 clampAll l ws = case ws of
     Nil -> Nil
   | w :: rest ->
-      b = if w.maximized then L.hudMaxBounds l else L.hudClampWin l w.bounds;
-      {w | bounds = b, savedBounds = L.hudClampWin l w.savedBounds} :: clampAll l rest.
+      b = if w.maximized then desktopBounds l else fitWindow l w.bounds;
+      {w | bounds = b, savedBounds = fitWindow l w.savedBounds} :: clampAll l rest.
 
 onFocus active st =
   d = clearDwell (clearCapture (dismissPopovers st));
@@ -521,8 +563,9 @@ onMove x y st =
   if not st.inputActive then st
   else if st.down and st.dragWin != 0 then applyDrag x y st
   else
-    target = hitAll st x y;
-    st1 = updateHoverReveal x y target {st | hover = target};
+    moved = Fold.track x y st;
+    target = hitAll moved x y;
+    st1 = updateHoverReveal x y target {moved | hover = target};
     st2 = updateDwell target st1;
     case st2.capture of
       L.HWinBody id -> deliverBodyPointer id x y (if st2.down then 1 else 0) st2
@@ -554,9 +597,10 @@ applyDrag x y st =
   orig = st.dragOrig;
   ws = updateWin st.dragWin (fn w ->
     if st.dragKind == 1 then
-      {w | maximized = False, bounds = L.hudClampWin l (L.rect (orig.x + dx) (orig.y + dy) orig.w orig.h)}
+      {w | maximized = False, bounds = fitWindow l (L.rect (orig.x + dx) (orig.y + dy) orig.w orig.h)}
     else
-      {w | maximized = False, bounds = L.hudClampWin l (L.rect orig.x orig.y (orig.w + dx) (orig.h + dy))}) st.windows;
+      {w | maximized = False, bounds = fitWindow l (L.rect orig.x orig.y
+        (L.min (l.w - orig.x) (orig.w + dx)) (L.min (l.h - orig.y) (orig.h + dy)))}) st.windows;
   {st | windows = ws}.
 
 isPopoverTarget t = case t of
@@ -620,6 +664,7 @@ onUp x y st =
   | L.HSysItem 1 -> toggleOpaqueChrome st2
   | L.HSysItem 2 -> toggleAlwaysShowControls st2
   | L.HSysItem 3 -> clearRecents st2
+  | L.HSysItem 7 -> toggleAutoHide st2
   | L.HConnRefresh -> requestConnProbe st2
   | L.HRecentsClear -> clearRecents st2
   | other -> st2.
@@ -637,6 +682,28 @@ pillAccent h active =
   else
     Bga (if active then bgPillAccent else bgPillHot).
 
+# Ease each island into the background over the first 14 logical pixels
+# of overlap. Use the deepest intersection, so stacking apps never compounds
+# the fade. Touching an edge and minimizing a window both leave the HUD clear.
+hudFade h r =
+  if h.autoHide or Fold.raised h then 0 else
+  depth = List.fold (fn acc w -> if w.minimized then acc else L.max acc (Fold.overlapDepth r w.bounds)) 0 h.windows;
+  span = L.px h.layout 14;
+  L.min span depth * 1000 / span.
+
+# Scene2D emits RGBA shapes (including borders) and RGB text. Preserve
+# the original fill alpha and leave labels a little stronger than the glass.
+fadeEntity amount entity = case entity of
+    S2.Ent mesh pos rot size (r,g,b,a) ->
+      S2.Ent mesh pos rot size (r,g,b,a * (1000 - amount * 84 / 100) / 1000)
+  | S2.Ent mesh pos rot size (r,g,b) ->
+      S2.Ent mesh pos rot size (r,g,b,1000 - amount * 68 / 100)
+  | other -> other.
+
+overlay h r es =
+  amount = hudFade h r;
+  if amount == 0 then es else List.map (fadeEntity amount) es.
+
 # shortcuts is a list of (id, title) pairs for the left desktop column.
 render h clock shortcuts =
   l = h.layout;
@@ -644,19 +711,34 @@ render h clock shortcuts =
   compact = L.hudCompact l;
   (baseEs, _) = S2.buildAtPos vp (wallpaperTree l h compact) 0 0 0;
   meshEs = if compact or h.wallpaper == WPlain then Nil else renderDustMesh vp l h 4;
-  scEs = if compact then Nil else renderShortcuts vp l h shortcuts 0 (L.hudPins l) 12;
-  rcEs = if compact then Nil else renderRecents vp l h h.recents 12;
+  scEs = if compact or Fold.hidden h Fold.Shortcuts then Nil else renderShortcuts vp l h shortcuts 0 (L.hudPins l) 820;
+  rcEs = if compact or Fold.hidden h Fold.Recents then Nil else renderRecents vp l h h.recents 820;
   winEs = renderWindows vp l h h.windows 40;
   badgesEs = renderBadges vp l clock h 860;
-  islandEs = renderOpenIsland vp l h 900;
+  islandEs = if Fold.hidden h Fold.OpenBar then Nil else renderOpenIsland vp l h 900;
+  barEs = if h.autoHide then List.concatMap (renderBar vp l h 920) Fold.parts else Nil;
   popEs = renderPopovers vp l h 940;
   Art.aligned l.h (List.append baseEs
     (List.append meshEs
-      (List.append scEs
-        (List.append rcEs
-          (List.append winEs
+      (List.append winEs
+        (List.append scEs
+          (List.append rcEs
             (List.append badgesEs
-              (List.append islandEs popEs))))))).
+              (List.append islandEs (List.append barEs popEs)))))))).
+
+# A dark rim keeps the mint handle visible over light and dark apps.
+renderBar vp l h d part =
+  if not (Fold.hidden h part) then Nil else
+  b = Fold.bar h part;
+  across = Fold.vertical l part;
+  thick = L.px l 3;
+  len = L.px l 32;
+  node = Box [W b.w, H b.h, Round (L.px l 4), Bg bgWinHeader, Center, Mid] [
+    Box [W (if across then thick else len), H (if across then len else thick),
+         Round (L.px l 2), Bg accent] Nil
+  ];
+  (es, _) = S2.buildAtPos vp node b.x b.y d;
+  es.
 
 wallpaperTree l h compact =
   Box [W l.w, H l.h, Bg bgCanvas, S2.Clip] Nil.
@@ -695,11 +777,12 @@ renderBadges vp l clock h d =
   (sEs, _) = S2.buildAtPos vp sysNode sb.x sb.y d;
   (cEs, _) = S2.buildAtPos vp connNode cb.x cb.y (d + 2);
   badge = Art.mark vp (sb.x + L.px l 10) (sb.y + L.px l 9) (L.px l 26) (d + 6);
-  List.append badge (List.append sEs cEs).
+  List.append (if Fold.hidden h Fold.SystemBadge then Nil else overlay h sb (List.append badge sEs))
+    (if Fold.hidden h Fold.Connections then Nil else overlay h cb cEs).
 
 renderPopovers vp l h d =
   sysEs = if not h.sysOpen then Nil else
-    p = L.hudSysPopover l;
+    p = sysPanel l;
     node = Box [Col, W p.w, H p.h, Pad (L.px l 10), Gap (L.px l 6), Round (L.px l 14),
                 pillFill h False False, Shadow, S2.Bord bordFocus] [
       sysRow l h 0 "Wallpaper: {wallpaperLabel h.wallpaper}",
@@ -708,7 +791,8 @@ renderPopovers vp l h d =
       sysRow l h 3 "Clear Recents ({List.length h.recents})",
       sysRow l h 4 "Home / Launcher     F2",
       sysRow l h 5 "Mobile preview     F3",
-      sysRow l h 6 "Panel preview     F4"
+      sysRow l h 6 "Panel preview     F4",
+      sysRow l h 7 "Auto-hide HUD: {if h.autoHide then "On" else "Off"}{if h.prefUnsaved then " (session only)" else ""}"
     ];
     (es, _) = S2.buildAtPos vp node p.x p.y d;
     es;
@@ -751,10 +835,10 @@ wallRow l h p i =
   ].
 
 sysRow l h i label =
-  r = L.hudSysItem l i;
+  r = sysItem l i;
   hot = h.hover == L.HSysItem i;
-  Box [Row, W r.w, H r.h, Pad (L.px l 8), Round (L.px l 8),
-       pillFill h hot False, S2.Bord (if hot then bordFocus else bordSubtle), Mid] [
+  Box [Row, W r.w, H r.h, Pad (L.min (L.px l 8) (L.max 0 ((r.h - L.px l 14) / 2))), Round (L.px l 8),
+       (if i == 7 and h.autoHide then pillAccent h True else pillFill h hot False), S2.Bord (if hot then bordFocus else bordSubtle), Mid] [
     Lbl [Fs (L.px l 11), Fg ink, S2.Ellip (L.max 40 (r.w - L.px l 16))] label
   ].
 
@@ -779,7 +863,7 @@ renderShortcuts vp l h xs i lim d = case xs of
         Lbl [Fs (L.px l 10), Fg ink, S2.Ellip (L.max 16 (r.w - L.px l 8))] title
       ];
       (es, _) = S2.buildAtPos vp node r.x r.y d;
-      List.append es (renderShortcuts vp l h rest (i + 1) lim d).
+      List.append (overlay h r es) (renderShortcuts vp l h rest (i + 1) lim d).
 
 renderRecents vp l h rs d =
   if rs == Nil then Nil
@@ -796,7 +880,7 @@ renderRecents vp l h rs d =
       ]
     ];
     (hEs, _) = S2.buildAtPos vp hdrNode hr.x hr.y d;
-    List.append hEs (renderRecentItems vp l h rs 0 d).
+    List.append (overlay h hr hEs) (renderRecentItems vp l h rs 0 d).
 
 renderRecentItems : _ -> _ -> _ -> (rs : List (String, String) | measure rs) -> Int -> Int -> List _ .
 renderRecentItems vp l h rs i d = case rs of
@@ -812,7 +896,7 @@ renderRecentItems vp l h rs i d = case rs of
         Lbl [Fs (L.px l 11), Fg ink, S2.Ellip (L.max 24 (r.w - L.px l 46))] title
       ];
       (es, _) = S2.buildAtPos vp node r.x r.y d;
-      List.append es (renderRecentItems vp l h rest (i + 1) d).
+      List.append (overlay h r es) (renderRecentItems vp l h rest (i + 1) d).
 
 renderWindows : _ -> _ -> _ -> (ws : List _ | measure ws) -> Int -> List _ .
 renderWindows vp l h ws d = case ws of
@@ -939,7 +1023,7 @@ renderOpenIsland vp l h d =
   else
     isl = L.hudOpenIsland l n;
     (es, _) = S2.buildAtPos vp (openIslandTree l h n isl) isl.x isl.y d;
-    es.
+    overlay h isl es.
 
 openIslandTree l h n isl =
   Box [Row, W isl.w, H isl.h, Pad (L.px l 5), Gap (L.px l 6), Round (L.px l 14),

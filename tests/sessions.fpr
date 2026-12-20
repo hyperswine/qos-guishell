@@ -1,5 +1,6 @@
 # Exercise the actual HUD effect interpreter on a disposable distribution disk.
 unsafe extbase.
+Desktop = use "desktop".
 G = use "../src/guishell".
 H = use "../src/hud".
 Q = use "mods/qsys".
@@ -67,6 +68,11 @@ one me env (id, title) =
 each me env Nil = Unit.
 each me env (p :: ps) = _ = one me env p; each me env ps.
 main =
+  _ = Desktop.run Unit;
+  _ = print "desktop edges: HOLDS";
+  _ = check (G.parsePrefs (G.prefText 1 True) == Ok (1,True)) "auto-hide on";
+  _ = check (G.parsePrefs (G.prefText 2 False) == Ok (2,False)) "auto-hide off";
+  _ = check (case G.parsePrefs "revision=2 autoHideHud=3" of Err why -> True | Ok p -> False) "invalid auto-hide value";
   me = myself Unit;
   (q, ctx) = Q.bootManagedSized me 960 600;
   Q.Qsys ns st vfs log apps = q;

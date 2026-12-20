@@ -1,0 +1,76 @@
+# Desktop HUD islands. Paint and input use the same folded rectangles.
+profile extbase.
+L = use "mods/shelllayout".
+List = use "std/list".
+
+Part = Type (Away | SystemBadge | Connections | Shortcuts | Recents | OpenBar).
+parts = [SystemBadge, Connections, Shortcuts, Recents, OpenBar].
+
+overlapDepth a b =
+  dx = L.min (a.x + a.w) (b.x + b.w) - L.max a.x b.x;
+  dy = L.min (a.y + a.h) (b.y + b.h) - L.max a.y b.y;
+  L.max 0 (L.min dx dy).
+
+pins h = L.min h.shortcutCount (L.hudPins h.layout).
+stack l first last = L.rect first.x first.y first.w (L.max 0 (L.min l.h (last.y + last.h) - first.y)).
+area h part =
+  l = h.layout;
+  case part of
+    SystemBadge -> L.hudSystemBadge l
+  | Connections -> L.hudConnBadge l
+  | OpenBar -> L.hudOpenIsland l (List.length h.windows)
+  | Shortcuts -> stack l (L.hudShortcut l 0) (L.hudShortcut l (pins h - 1))
+  | Recents -> stack l (L.hudRecentsHeader l) (L.hudRecentItem l (List.length h.recents - 1))
+  | Away -> L.rect 0 0 0 0.
+
+available h part = case part of
+    Away -> False
+  | Shortcuts -> not (L.hudCompact h.layout) and pins h > 0
+  | Recents -> not (L.hudCompact h.layout) and h.recents != Nil
+  | OpenBar -> h.windows != Nil
+  | SystemBadge -> not h.sysOpen
+  | Connections -> not h.connOpen.
+
+raised h = h.ctrlHeld and not h.ctrlSuppressed.
+covered h part =
+  if not h.autoHide or raised h or not (available h part) then False else
+  r = area h part;
+  List.any (fn w -> not w.minimized and overlapDepth r w.bounds > 0) h.windows.
+hidden h part = h.peek != part and covered h part.
+
+# The two bottom badges sit closer to the bottom than the sides. On narrow
+# displays move Connections to the left to keep the two handles distinct.
+vertical l part = part == Shortcuts or part == Recents or (part == Connections and l.w < L.px l 340).
+bar h part =
+  l = h.layout;
+  r = area h part;
+  thick = L.px l 9;
+  len = L.px l 46;
+  if vertical l part then
+    L.rect (if part == Recents then l.w - thick else 0)
+      (L.clamp 0 (L.max 0 (l.h - len)) (r.y + (r.h - len) / 2)) thick len
+  else
+    L.rect (L.clamp 0 (L.max 0 (l.w - len)) (r.x + (r.w - len) / 2))
+      (if part == SystemBadge then 0 else l.h - thick) len thick.
+
+# The travel area matters only after entering the handle. Crossing the
+# empty margin or the gaps between shortcuts must not retract the HUD.
+travel h part =
+  r = area h part;
+  b = bar h part;
+  x = L.min b.x r.x;
+  y = L.min b.y r.y;
+  L.rect x y (L.max (b.x + b.w) (r.x + r.w) - x) (L.max (b.y + b.h) (r.y + r.h) - y).
+
+atBar h x y =
+  if not h.autoHide or raised h then Away else
+  case List.find (fn part -> available h part and L.inside (bar h part) x y and covered h part) parts of
+    None -> Away
+  | Some part -> part.
+
+track x y h =
+  if not h.autoHide or h.down then h else
+  next = atBar h x y;
+  if next != Away then {h | peek = next}
+  else if covered h h.peek and L.inside (travel h h.peek) x y then h
+  else {h | peek = Away}.

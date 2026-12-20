@@ -1,0 +1,102 @@
+# Run from sessions.fpr with the same desktop input and paint helpers as Main.
+profile extbase.
+H = use "../src/hud".
+F = use "../src/hudfold".
+L = use "mods/shelllayout".
+S = use "mods/scene2d".
+
+check True why = Unit.
+check False why = error why.
+bounds h = case H.findWin 1 h.windows of
+    Some w -> w.bounds
+  | None -> error "missing test window".
+
+drag h x y tx ty =
+  d = H.onDown x y h;
+  H.onUp tx ty (H.onMove tx ty d).
+
+edges l =
+  h = H.openWindow "files" "Files" False (H.init l);
+  a = bounds h;
+  moved = drag h (a.x + 5) (a.y + 5) (l.w - 1) (l.h - 1);
+  b = bounds moved;
+  _ = check (b.x + b.w == l.w and b.y + b.h == l.h) "right/bottom edge reserved";
+  back = drag moved (b.x + 5) (b.y + 5) 0 0;
+  _ = check (bounds back == L.rect 0 0 b.w b.h) "top/left edge reserved";
+  grown = drag h (a.x + a.w - 4) (a.y + a.h - 4) (l.w - 1) (l.h - 1);
+  _ = check (bounds grown == L.rect a.x a.y (l.w - a.x) (l.h - a.y)) "grip moved origin";
+  full = H.toggleMaximizeWin 1 moved;
+  _ = check (bounds full == L.rect 0 0 l.w l.h) "maximize left a margin";
+  _ = check (bounds (H.toggleMaximizeWin 1 full) == b) "lost restored position";
+  _ = check (bounds (H.onResize 800 450 full) == L.rect 0 0 800 450) "resized maximum";
+  check (bounds (H.onResize 128 90 moved) == L.rect 0 0 128 90) "window exceeds tiny display".
+
+click h r =
+  x = r.x + r.w / 2; y = r.y + r.h / 2;
+  H.onUp x y (H.onDown x y h).
+hover h r = H.onMove (r.x + r.w / 2) (r.y + r.h / 2) h.
+
+folding low m =
+  l = low.layout;
+  sb = L.hudSystemBadge l;
+  row = H.sysItem l 7;
+  menu = click (H.clearCmds low) sb;
+  _ = check (menu.sysOpen and not menu.autoHide) "fade mode should remain selectable";
+  auto = click menu row;
+  _ = check (auto.autoHide and auto.cmds == [H.HSavePrefs]) "auto-hide setting";
+  a = H.onEscape auto;
+  _ = check (F.hidden a F.OpenBar and not (F.hidden a F.Connections)) "only fold covered HUD";
+  _ = check (not (F.hidden (H.minimizeWin 1 a) F.OpenBar)) "minimized app kept bar folded";
+  item = L.hudOpenItem l 1 0;
+  bottom = F.bar a F.OpenBar;
+  _ = check (bottom.y + bottom.h == l.h and H.hitAll a item.x item.y == L.HWinBody 1) "folded Open blocked Files";
+  opened = hover a bottom;
+  _ = check (H.hitAll opened item.x item.y == L.HOpen 1) "hover did not restore Open";
+  _ = check (F.hidden (H.onMove 610 450 opened) F.OpenBar) "Open stayed expanded";
+  left = F.bar m F.Shortcuts; right = F.bar m F.Recents;
+  _ = check (left.x == 0 and right.x + right.w == l.w and (F.bar m F.SystemBadge).y == 0) "edge selection";
+  tile = L.hudShortcut l 2;
+  gap = H.onMove (left.x + left.w + 2) (left.y + 1) (hover m left);
+  peek = hover gap tile;
+  _ = check (peek.hover == L.HShortcut 2 and F.hidden peek F.Recents) "lost dock while crossing margin";
+  _ = check (H.hitAll (H.onEscape peek) tile.x tile.y == L.HWinBody 1) "escape did not retract";
+  _ = check ((H.onCancel peek).peek == F.Away and (H.onResize 800 450 peek).peek == F.Away) "stale hover";
+  _ = check (not (F.hidden (H.onCtrl True m) F.Shortcuts)) "Ctrl did not raise HUD";
+  pop = click (hover m (F.bar m F.SystemBadge)) sb;
+  _ = check (pop.sysOpen and not (F.hidden pop F.SystemBadge)) "cannot reach System when maximized";
+  check (not (click pop row).autoHide) "cannot switch back to fade".
+
+run u =
+  _ = edges (L.layout 960 600);
+  _ = edges (L.layout 1920 1080);
+  l = L.layout 1280 720;
+  initial = H.openWindow "files" "Files" False (H.init l);
+  maximized = H.toggleMaximizeWin 1 initial;
+  _ = check (initial.autoHide and F.hidden maximized F.Shortcuts and F.hidden maximized F.OpenBar) "auto-hide should be the default";
+  menu = click (H.clearCmds initial) (L.hudSystemBadge l);
+  off = click menu (H.sysItem l 7);
+  _ = check (not off.autoHide and off.cmds == [H.HSavePrefs]) "save explicit fade choice";
+  h = H.clearCmds (H.onEscape off);
+  a = bounds h;
+  island = L.hudOpenIsland l 1;
+  item = L.hudOpenItem l 1 0;
+  touching = drag h (a.x + 5) (a.y + 5) 305 (island.y - a.h + 5);
+  _ = check (H.hudFade touching island == 0) "touching should not fade";
+  partial = drag touching 305 (island.y - a.h + 5) 305 (island.y - a.h + 10);
+  f = H.hudFade partial island;
+  _ = check (f > 0 and f < 1000) "missing gradual fade";
+  low = drag h (a.x + 5) (a.y + 5) 305 719;
+  _ = check (H.hudFade low island == 1000 and H.hudFade low (L.hudConnBadge l) == 0) "fade islands independently";
+  _ = check (H.hitAll low item.x item.y == L.HWinBody 1) "Open intercepted window";
+  _ = check (H.hudFade (H.minimizeWin 1 low) island == 0) "minimized window dimmed Open";
+  raised = H.onCtrl True low;
+  _ = check (H.hudFade raised island == 0 and H.hitAll raised item.x item.y == L.HOpen 1) "Ctrl did not restore Open";
+  full = H.toggleMaximizeWin 1 low;
+  tile = L.hudShortcut l 0;
+  _ = check (H.hitAll full tile.x tile.y == L.HWinBody 1 and H.hitAll (H.onCtrl True full) tile.x tile.y == L.HShortcut 0) "shortcut routing";
+  _ = check (H.hudFade full (L.hudRecentItem l 0) == 1000 and H.hudFade full (L.hudSystemBadge l) == 1000) "maximized overlay";
+  _ = folding low maximized;
+  shape = S.Ent "quad" (0,0,1) 0 (1,1,1) (2,3,4,900);
+  label = S.Ent (0,"Files") (0,0,1) 0 (1,1,1) (2,3,4);
+  _ = check (H.overlay low island [shape,label] == [S.Ent "quad" (0,0,1) 0 (1,1,1) (2,3,4,144), S.Ent (0,"Files") (0,0,1) 0 (1,1,1) (2,3,4,320)]) "HUD fill or text opacity";
+  check (H.overlay raised island [shape,label] == [shape,label]) "revealed HUD changed colors".
