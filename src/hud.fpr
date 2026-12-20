@@ -23,15 +23,13 @@ HudCmd = Type (HLaunch Int String Int Int | HDeliver Int AW.Event | HResize Int 
 
 # App-provided upper-left HUD control (label, AW.Key code to deliver on click).
 HudCtrl = Type (HudCtrl String Int).
-defaultCtrls tileId =
-  if strIndexOf "Editor" tileId >= 0 or strIndexOf "editor" tileId >= 0 then
+# The tile URL locates an archive. Only the attached manifest identifies its UI.
+defaultCtrls aid =
+  if aid == "editor" or aid == "Editor" then
     [HudCtrl "Menu" (AW.ctrl AW.keyO), HudCtrl "Out" (AW.ctrl AW.keyJ), HudCtrl "Save" (AW.ctrl AW.keyS)]
-  else if strIndexOf "Files" tileId >= 0 or strIndexOf "browser" tileId >= 0 or strIndexOf "Browser" tileId >= 0 then
+  else if aid == "files" or aid == "Files" then
     [HudCtrl "Peek" AW.keySpace, HudCtrl "<" AW.keyBackspace, HudCtrl ">" AW.keyEnter]
   else Nil.
-defaultTabs tileId title =
-  if title == "Editor" or title == "Files" then [title, "{title} 2"]
-  else if defaultCtrls tileId != Nil then [title] else Nil.
 
 # Wallpaper modes: starless Dust Mesh (default), Dust Mesh with green star, or plain opaque.
 Wallpaper = Type (WStarless | WStar | WPlain).
@@ -165,7 +163,7 @@ applyConnStatus online label detail h =
 openWindow tileId title dirty h =
   id = h.nextId;
   b = L.hudDefaultWin h.layout (List.length h.windows);
-  win = {id = id, tileId = tileId, title = title, bounds = b, savedBounds = b, minimized = False, maximized = False, dirty = dirty, dirtySlots = [dirty, False], ctrls = defaultCtrls tileId, tabs = defaultTabs tileId title, activeTab = 0, frame = emptyFrame, failed = False, status = "Loading"};
+  win = {id = id, tileId = tileId, title = title, bounds = b, savedBounds = b, minimized = False, maximized = False, dirty = dirty, dirtySlots = [dirty, False], ctrls = Nil, tabs = Nil, activeTab = 0, frame = emptyFrame, failed = False, status = "Loading"};
   br = bodyRect h.layout win;
   recents = addRecent tileId title h.recents;
   d = clearDwell (clearCapture (dismissPopovers h));
@@ -174,6 +172,16 @@ openWindow tileId title dirty h =
 
 setWindowControls winId ctrls h =
   {h | windows = updateWin winId (fn w -> {w | ctrls = ctrls}) h.windows}.
+
+# Configure once on attachment. A second session must keep the first
+# tab's live label, dirty state and selection.
+configureApp winId aid h =
+  controls = defaultCtrls aid;
+  label = if aid == "editor" or aid == "Editor" then "Editor" else "Files";
+  if controls == Nil then h else
+    {h | windows = updateWin winId (fn w ->
+      if w.tabs != Nil then w else
+        {w | title = label, ctrls = controls, tabs = [label, "{label} 2"]}) h.windows}.
 
 setWindowTabs winId tabs activeIdx h =
   n = List.length tabs;

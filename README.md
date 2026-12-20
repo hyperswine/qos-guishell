@@ -39,3 +39,23 @@ opens the Main shell bundled with the SDK.
 Open this repository as its own VS Code workspace. Its workspace settings
 clear any user-level `fpr.home` override so the FP-RISC extension can use
 the SDK selected by `qos.toml` for diagnostics and module navigation.
+
+## Checking extracted apps
+
+Editor and Files get two independent sessions each. The HUD selects their
+controls from the attached app ID, so renaming an archive leaves the controls
+unchanged. Each tab opens the standard desktop entry and keeps its own state.
+
+With the six distribution apps, run this from the shell checkout on a fresh
+test disk. The test opens every app, types into Editor, switches tabs in
+Editor and Files, and checks Terminal output from `ls /`. The forced build
+picks up changes outside the test directory.
+
+```sh
+work=$(mktemp -d)
+(cd ../qos-distribution && fpr sol disk.sol "$work/main.disk")
+qos build -f tests && qos run tests --disk "$work/main.disk"
+```
+
+Expect `shell sessions: HOLDS`. An installed SDK predating the QOS legacy
+index cleanup may still log a missing `apps/index` at boot.

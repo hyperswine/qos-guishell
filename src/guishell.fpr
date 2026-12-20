@@ -137,7 +137,8 @@ installed : _ -> _ -> _ -> _ .
 installed me store apps = case store of
     None -> Nil
   | Some st -> case FS.readLatest me st "apps/index" of
-      Err why -> _ = Sys.logAt (if FS.missing why then 1 else 2) "shell: app index unavailable ({why})"; Nil
+      Err why -> if FS.missing why then Nil else
+        _ = Sys.logAt 2 "shell: app index unavailable ({why})"; Nil
     | Ok s -> diskTiles (AK.lines s) apps.
 
 diskTiles : (ids : List String | measure ids) -> _ -> _ .
@@ -560,9 +561,8 @@ hudStartSession : unsafe _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ -> _ .
 hudStartSession me ns st winId aid tab bw bh m =
   sess = spawn (AP.run me (Some ns) st bw bh);
   slot = hudSlot winId m.hud;
-  next = {m | hudSessions = (winId, slot, sess) :: m.hudSessions};
-  cmd = if slot == 1 and aid == "editor" then AP.OpenEditorTab tab else AP.OpenNamed aid tab;
-  applyHudReply winId next (AP.call me sess cmd).
+  next = {m | hud = Hud.configureApp winId aid m.hud, hudSessions = (winId, slot, sess) :: m.hudSessions};
+  applyHudReply winId next (AP.call me sess (AP.OpenNamed aid tab)).
 
 hudEffects : unsafe _ -> _ -> _ -> _ -> _ .
 hudEffects me env m Nil = m.

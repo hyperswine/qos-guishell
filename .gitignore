@@ -2,3 +2,6 @@
 /data/
 .DS_Store
 .vscode/
+
+/tests/build/
+/tests/data/

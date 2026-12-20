@@ -1,0 +1,78 @@
+# Exercise the actual HUD effect interpreter on a disposable distribution disk.
+unsafe extbase.
+G = use "../src/guishell".
+H = use "../src/hud".
+Q = use "mods/qsys".
+A = use "mods/appwire".
+L = use "std/list".
+S = use "mods/scene2d".
+
+check True why = Unit.
+check False why = error why.
+window m = case H.findWin 1 m.hud.windows of
+    None -> error "missing window"
+  | Some w -> if w.failed then error "{w.tileId}: {w.status}" else w.
+flush me env m h = G.hudEffects me env {m | hud = H.clearCmds h} h.cmds.
+deliver me env m e = G.hudEffectOne me env m (H.HDeliver 1 e).
+keys me env m Nil = m.
+keys me env m (k :: ks) = keys me env (deliver me env m (A.Key k)) ks.
+select me env m slot =
+  n = flush me env m (H.selectTab 1 slot m.hud);
+  _ = check ((window n).activeTab == slot) "tab selection";
+  n.
+hasText needle (S.Lbl attrs text) = strIndexOf needle text >= 0.
+hasText needle (S.Box attrs kids) = L.any (hasText needle) kids.
+hasText needle other = False.
+terminalReady w = case w.frame of
+    A.Frame _ _ tree _ _ -> hasText "apps" tree
+  | other -> False.
+awaitFrame me env m accept left =
+  w = window m;
+  if accept w then m else if left <= 0 then error "{w.tileId} stalled: {w.status}" else
+    _ = Sys.sleepUs 20000;
+    awaitFrame me env (deliver me env m (A.Focus True)) accept (left - 1).
+expect me env m status = awaitFrame me env m (fn w -> w.status == status) 150.
+
+tabs me env m editor =
+  w = window m;
+  _ = check (L.length w.tabs == 2 and L.length w.ctrls == 3) "missing tabs or controls";
+  initial = if editor then "Editing: untitled" else "Folder: /";
+  changed = if editor then "Unsaved: untitled" else "Folder: /apps";
+  ready = expect me env m initial;
+  first = expect me env (keys me env ready (if editor then [30] else [28])) changed;
+  second = expect me env (select me env first 1) initial;
+  _ = check (L.length second.hudSessions == 2 and (window second).dirty == editor) "lost first session";
+  restored = expect me env (select me env second 0) changed;
+  _ = check (L.length restored.hudSessions == 2) "restoring spawned another session";
+  restored.
+
+one me env (id, title) =
+  m = G.init env;
+  # Neither the file name nor a misleading title should decide the controls.
+  h = H.openWindow id "Editor" False (H.clearCmds m.hud);
+  a = flush me env m h;
+  b = G.hudEffectOne me env a (H.HResize 1 800 480);
+  (url, aid, table) = case b.attached of [hit] -> hit | other -> error "expected one attachment";
+  _ = check (url == "/apps/{aid}.qa") "unexpected distribution path: {url}";
+  w = window b;
+  special = aid == "editor" or aid == "files";
+  _ = check (special or (w.ctrls == Nil and w.tabs == Nil)) "controls leaked to {aid}";
+  # ls / exercises a namespace job. Key 53 is slash.
+  final = if special then tabs me env b (aid == "editor")
+    else if aid == "terminal" then awaitFrame me env (keys me env b [A.keyL, A.keyS, A.keySpace, 53, A.keyEnter]) terminalReady 150
+    else expect me env b "Ready";
+  closed = G.hudEffectOne me env final (H.HClose 1);
+  _ = check (closed.hudSessions == Nil) "session leak";
+  print "{aid}: HOLDS".
+each me env Nil = Unit.
+each me env (p :: ps) = _ = one me env p; each me env ps.
+main =
+  me = myself Unit;
+  (q, ctx) = Q.bootManagedSized me 960 600;
+  Q.Qsys ns st vfs log apps = q;
+  tiles = G.fileApps me ns;
+  _ = check (L.length tiles == 6) "expected six distribution apps";
+  _ = check (G.installed me st apps == Nil) "unexpected legacy index";
+  _ = each me (q, tiles, 0, spawn (fn self -> Unit), spawn (fn self -> Unit)) (G.hudShortcuts tiles);
+  _ = Q.stop me ctx;
+  print "shell sessions: HOLDS".
