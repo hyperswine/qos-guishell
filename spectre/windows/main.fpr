@@ -1,0 +1,89 @@
+# The supervisor hands off actor addresses, never UI closures. Each
+# window gets a single live SDK model in its own native process.
+profile extbase.
+Boot = use "../main".
+H = use "../../src/hud".
+L = use "mods/shelllayout".
+SI = use "mods/shellinput".
+AW = use "programs/mods/appwire".
+W = use "programs/mods/windowwire".
+F = use "qos/session".
+S = use "qos/surface".
+A = use "std/actor".
+T = use "std/typedactor".
+List = use "std/list".
+
+lookup : String -> (clients : List (String,AnyActor) | measure clients) -> Option (Actor W.Message) .
+lookup id clients = case clients of
+    Nil -> None
+  | (name,root) :: rest -> if name == id then Some (T.untyped root) else lookup id rest.
+
+deliver me clients wid event h = case H.findWin wid h.windows of
+    None -> h
+  | Some win -> case lookup win.tileId clients of
+        None -> H.applyError wid "No installed window client" h
+      | Some client -> case T.call me client (W.Deliver wid event) of
+          Err why -> H.applyError wid why h
+        | Ok frame -> case frame of
+            AW.Frame sid rev tree values status ->
+              if sid == wid then H.applyFrame wid frame h else H.applyError wid "Stale window reply" h
+          | _ -> H.applyError wid "Window refused request" h.
+
+close me clients old wid = case H.findWin wid old.windows of
+    None -> Unit
+  | Some win -> case lookup win.tileId clients of
+        None -> Unit
+      | Some client -> _ = T.call me client (W.Reset wid); Unit.
+
+effect me clients old h cmd = case cmd of
+    H.HLaunch wid id w height -> deliver me clients wid (AW.Resize w height) h
+  | H.HResize wid w height -> deliver me clients wid (AW.Resize w height) h
+  | H.HDeliver wid event -> deliver me clients wid event h
+  | H.HClose wid -> _ = close me clients old wid; h
+  | _ -> h.
+
+applyCommands me clients old h =
+  changed = old.focused != h.focused;
+  blurred = if changed then deliver me clients old.focused (AW.Focus False) h else h;
+  updated = List.fold (effect me clients old) (H.clearCmds blurred) h.cmds;
+  if changed then deliver me clients updated.focused (AW.Focus True) updated else updated.
+
+game cmds = case cmds of
+    [H.HLaunch _ "terra" _ _] -> True
+  | _ -> False.
+
+turn pair =
+  me = myself Unit;
+  ((reply,target,clients,pins,h,ptr,last),policy) = A.tidy me pair;
+  (kind,a,b) = case S.poll me target of Ok raw -> raw | Err why -> error why;
+  ((tag,key,value),next) = SI.adapt kind a b ptr;
+  event = if tag == 4 and value == 1 then SI.decode key else SI.Key 0;
+  idle = event == SI.Key 0;
+  _ = if idle then Sys.sleepUs 16000 else Unit;
+  tick = idle and F.elapsed last (F.now Unit) >= 1000;
+  changed = if idle then H.onTick 16 h else Boot.route pins event h;
+  if game changed.cmds then (False,((reply,target,clients,pins,{h | cmds=changed.cmds,recents=changed.recents},next,last),policy)) else
+  fresh = if idle and not tick then H.clearCmds changed else applyCommands me clients h changed;
+  _ = if H.visualKey fresh == H.visualKey h then Unit else Boot.show me target fresh pins;
+  stamp = if tick then F.now Unit else last;
+  (event != SI.Key SI.closeBase,((reply,target,clients,pins,fresh,next,stamp),policy)).
+
+worker reply target clients pins dims ptr self =
+  me = T.me self;
+  (w,h) = dims;
+  initial = H.init (L.layout w h);
+  desktop = {initial | shortcutCount=List.length pins};
+  _ = Boot.show me target desktop pins;
+  _ = print "Spectre windows ready";
+  ((answer,_,_,_,_,_,_),_) = Sys.loop ((reply,target,clients,pins,desktop,ptr,F.now Unit),A.tidySmall) turn;
+  _ = send answer "closed";
+  Unit.
+
+run clients me ns target dims ptr =
+  pins = case F.read me ns "main" "index" of Ok text -> Boot.shortcuts text | Err why -> error why;
+  child = A.spawnWith (A.Dynamic 4) (worker (A.answersTo me) target clients pins dims ptr);
+  case receiveFromRes (A.answers me) child of Ok answer -> answer | Err why -> error why.
+
+main =
+  clients = receive (A.answers (myself Unit));
+  F.withSession "main" (run clients).

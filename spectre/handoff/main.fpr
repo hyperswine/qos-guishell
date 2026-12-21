@@ -1,0 +1,63 @@
+# The supervisor hands off actor addresses, never UI closures. Each
+# window gets a single live SDK model in its own native process.
+profile extbase.
+Boot = use "../main".
+H = use "../../src/hud".
+L = use "mods/shelllayout".
+Win = use "../windows/main".
+AW = use "programs/mods/appwire".
+F = use "qos/session".
+A = use "std/actor".
+T = use "std/typedactor".
+List = use "std/list".
+
+# The handoff carries data only. Rebuild the Scene2D trees from the
+# checkpointed window actors after the game releases the display.
+Wire = use "std/wire".
+Bounds = Record {x:Int,y:Int,w:Int,h:Int}.
+Position = Record {id:Int,tileId:String,title:String,bounds:Bounds,savedBounds:Bounds,minimized:Bool,maximized:Bool}.
+Layout = Record {windows:List Position,focused:Int,nextId:Int,recents:List (String,String),wallpaper:H.Wallpaper,
+  autoHide:Bool,opaqueChrome:Bool,alwaysShowControls:Bool}.
+Envelope = Record {layout:Layout}.
+codec = @Envelope.layout.
+position w = {id=w.id,tileId=w.tileId,title=w.title,bounds=w.bounds,savedBounds=w.savedBounds,
+              minimized=w.minimized,maximized=w.maximized}.
+saveLayout h =
+  Wire.pickle Wire.Fast codec {windows=List.map position h.windows,focused=h.focused,nextId=h.nextId,
+    recents=h.recents,wallpaper=h.wallpaper,autoHide=h.autoHide,opaqueChrome=h.opaqueChrome,alwaysShowControls=h.alwaysShowControls}.
+
+reopen me clients h p =
+  opened = H.openWindow p.tileId p.title False {h | nextId=p.id};
+  ws = H.updateWin p.id (fn w -> {w | bounds=p.bounds,savedBounds=p.savedBounds,
+    minimized=p.minimized,maximized=p.maximized}) opened.windows;
+  Win.deliver me clients p.id (AW.Focus (h.focused == p.id)) (H.clearCmds {opened | windows=ws,focused=h.focused}).
+
+resume me clients h bytes = if bytes == "" then h else
+  case Wire.unpickle codec bytes of
+      Err why -> error "invalid shell state {why}"
+    | Ok saved ->
+      ready = List.fold (reopen me clients) {h | focused=saved.focused} saved.windows;
+      {ready | nextId=saved.nextId,recents=saved.recents,wallpaper=saved.wallpaper,
+        autoHide=saved.autoHide,opaqueChrome=saved.opaqueChrome,alwaysShowControls=saved.alwaysShowControls}.
+
+worker reply target clients pins dims ptr bytes self =
+  me = T.me self;
+  (w,h) = dims;
+  initial = H.init (L.layout w h);
+  desktop = resume me clients {initial | shortcutCount=List.length pins} bytes;
+  _ = Boot.show me target desktop pins;
+  _ = print "Spectre windows ready";
+  ((answer,_,_,_,final,_,_),_) = Sys.loop ((reply,target,clients,pins,desktop,ptr,F.now Unit),A.tidySmall) Win.turn;
+  # Only the launch command and updated recents survive the click.
+  _ = send answer (if Win.game final.cmds then "terra:" + saveLayout final else "closed");
+  Unit.
+
+run clients bytes me ns target dims ptr =
+  pins = case F.read me ns "main" "index" of Ok text -> Boot.shortcuts text | Err why -> error why;
+  child = A.spawnWith (A.Dynamic 4) (worker (A.answersTo me) target clients pins dims ptr bytes);
+  case receiveFromRes (A.answers me) child of Ok answer -> answer | Err why -> error why.
+
+main =
+  clients = receive (A.answers (myself Unit));
+  bytes = receive (A.answers (myself Unit));
+  F.withSession "main" (run clients bytes).
