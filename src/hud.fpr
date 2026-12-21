@@ -706,6 +706,11 @@ overlay h r es =
 
 # shortcuts is a list of (id, title) pairs for the left desktop column.
 render h clock shortcuts =
+  Art.aligned h.layout.h (layers h clock shortcuts).
+
+# The indexed compositor uses the same painter order and logical positions
+# as hit testing. Only the perspective walker needs camera compensation.
+layers h clock shortcuts =
   l = h.layout;
   vp = (l.w, l.h);
   compact = L.hudCompact l;
@@ -718,13 +723,13 @@ render h clock shortcuts =
   islandEs = if Fold.hidden h Fold.OpenBar then Nil else renderOpenIsland vp l h 900;
   barEs = if h.autoHide then List.concatMap (renderBar vp l h 920) Fold.parts else Nil;
   popEs = renderPopovers vp l h 940;
-  Art.aligned l.h (List.append baseEs
+  List.append baseEs
     (List.append meshEs
       (List.append winEs
         (List.append scEs
           (List.append rcEs
             (List.append badgesEs
-              (List.append islandEs (List.append barEs popEs)))))))).
+              (List.append islandEs (List.append barEs popEs))))))).
 
 # A dark rim keeps the mint handle visible over light and dark apps.
 renderBar vp l h d part =

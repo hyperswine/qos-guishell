@@ -1,0 +1,67 @@
+# Main's single-foreground profile. The supervisor owns process placement
+# and revocation. Main owns tile discovery, selection and launch policy.
+profile extbase.
+F = use "qos/session".
+S = use "qos/surface".
+List = use "std/list".
+Str = use "std/string".
+
+name "clock" = "Clock".
+name "files" = "Files".
+name "terra" = "Terra II".
+name "pressure" = "Memory test".
+name "broken" = "Image test".
+name "denied" = "Permission test".
+name _ = "".
+
+# A shell decision is consumed once, after Main has released its surface.
+# The supervisor checks these rights against the installed manifest.
+select "clock" = "surface clock".
+select "files" = "browse files".
+select "terra" = "save terra".
+select "pressure" = "isolated pressure".
+select "broken" = "isolated broken".
+select "denied" = "isolated denied".
+select _ = "".
+
+tile layout selected pair =
+  (id,n) = pair;
+  r = F.tile layout n;
+  active = n == selected;
+  [S.fill r.x r.y r.w r.h (if active then 171 else 132),
+   S.fill (r.x + 2) (r.y + 2) (r.w - 4) (r.h - 4) (if active then 144 else 0),
+   S.label (r.x + 24) (r.y + 55) (name id)].
+
+paint me target l pairs selected =
+  header = [S.fill 0 0 l.w 94 171, S.label 42 39 "QOS  /  Main",
+            S.label 42 (l.h - 51) "Arrows  Move      Enter  Open      Esc  Return"];
+  F.draw me target (List.append header (List.concat (List.map (tile l selected) pairs))).
+
+step me target l apps pairs (n,pressed,input,_) =
+  (event,next) = F.input me target input;
+  count = List.length apps;
+  (chosen,held,open) = case event of
+      F.Key 28 -> (n,0 - 1,True)
+    | F.Key 106 -> ((n + 1) % count,0 - 1,False)
+    | F.Key 105 -> ((n + count - 1) % count,0 - 1,False)
+    | F.Key 108 -> ((n + l.cols) % count,0 - 1,False)
+    | F.Key 103 -> ((n + count * l.cols - l.cols) % count,0 - 1,False)
+    | F.Down x y -> i = F.hit l count x y; (if i < 0 then n else i,i,False)
+    | F.Up x y -> (n,0 - 1,pressed >= 0 and F.hit l count x y == pressed)
+    | F.Idle -> _ = Sys.sleepUs 25000; (n,pressed,False)
+    | _ -> (n,0 - 1,False);
+  _ = if chosen == n then Unit else paint me target l pairs chosen;
+  action = if open then select (List.getWithDefault "" chosen apps) else "";
+  (action == "",(chosen,held,next,action)).
+
+run me ns target (w,h) ptr =
+  l = F.layout w h;
+  index = case F.read me ns "main" "index" of Ok s -> s | Err why -> error why;
+  apps = List.take l.capacity (List.filter (fn s -> name s != "") (Str.split "\n" index));
+  pairs = List.zip apps [0,1,2,3,4,5];
+  _ = if apps == Nil then error "no installed applications" else paint me target l pairs 0;
+  _ = print "Main ready {apps}";
+  (_,_,_,action) = Sys.loop (0,0 - 1,ptr,"") (step me target l apps pairs);
+  action.
+
+main = F.withSession "main" run.

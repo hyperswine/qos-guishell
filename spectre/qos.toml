@@ -1,0 +1,19 @@
+manifest = 2
+
+[app]
+id = "main"
+name = "QOS Main"
+version = "1.0.0"
+kind = "app"
+
+[build]
+entry = "main.fpr"
+target = "qos-portable"
+
+[run]
+display = "gl"
+disk-mb = 8
+
+[permissions]
+"/services/files/main" = "read"
+"/services/graphics/main" = "rw"
