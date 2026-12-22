@@ -54,7 +54,7 @@ game cmds = case cmds of
 
 turn pair =
   me = myself Unit;
-  ((reply,target,clients,pins,h,ptr,last),policy) = A.tidy me pair;
+  ((reply,target,clients,pins,h,ptr,last,cache),policy) = A.tidy me pair;
   (kind,a,b) = case S.poll me target of Ok raw -> raw | Err why -> error why;
   ((tag,key,value),next) = SI.adapt kind a b ptr;
   event = if tag == 4 and value == 1 then SI.decode key else SI.Key 0;
@@ -62,20 +62,20 @@ turn pair =
   _ = if idle then Sys.sleepUs 16000 else Unit;
   tick = idle and F.elapsed last (F.now Unit) >= 1000;
   changed = if idle then H.onTick 16 h else Boot.route pins event h;
-  if game changed.cmds then (False,((reply,target,clients,pins,{h | cmds=changed.cmds,recents=changed.recents},next,last),policy)) else
+  if game changed.cmds then (False,((reply,target,clients,pins,{h | cmds=changed.cmds,recents=changed.recents},next,last,cache),policy)) else
   fresh = if idle and not tick then H.clearCmds changed else applyCommands me clients h changed;
-  _ = if H.visualKey fresh == H.visualKey h then Unit else Boot.show me target fresh pins;
+  cache1 = if (idle or Boot.isFallback cache) and H.visualKey fresh == H.visualKey h then cache else Boot.showLayered me target fresh pins cache;
   stamp = if tick then F.now Unit else last;
-  (event != SI.Key SI.closeBase,((reply,target,clients,pins,fresh,next,stamp),policy)).
+  (event != SI.Key SI.closeBase,((reply,target,clients,pins,fresh,next,stamp,cache1),policy)).
 
 worker reply target clients pins dims ptr self =
   me = T.me self;
   (w,h) = dims;
   initial = H.init (L.layout w h);
   desktop = {initial | shortcutCount=List.length pins};
-  _ = Boot.show me target desktop pins;
+  cache = Boot.showLayered me target desktop pins Boot.initCache;
   _ = print "Spectre windows ready";
-  ((answer,_,_,_,_,_,_),_) = Sys.loop ((reply,target,clients,pins,desktop,ptr,F.now Unit),A.tidySmall) turn;
+  ((answer,_,_,_,_,_,_,_),_) = Sys.loop ((reply,target,clients,pins,desktop,ptr,F.now Unit,cache),A.tidySmall) turn;
   _ = send answer "closed";
   Unit.
 

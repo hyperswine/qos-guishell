@@ -4,6 +4,7 @@ profile extbase.
 H = use "../src/hud".
 L = use "mods/shelllayout".
 SI = use "mods/shellinput".
+S2 = use "mods/scene2d".
 F = use "qos/session".
 S = use "qos/surface".
 T = use "std/typedactor".
@@ -28,6 +29,111 @@ show me target h pins =
     | Ok (n,_) -> error "HUD refused {n}"
     | Err why -> error why.
 
+initCache = (0, None, None, Nil, Nil).
+isFallback (mode, _, _, _, _) = mode == 0 - 1.
+
+sentinel name a b c = S2.Ent name (a, b, c) 0 (0, 0, 0) (0, 0, 0).
+
+wrapLayer slot ents =
+  sentinel "layer:begin" slot 0 0 :: List.append ents [sentinel "layer:commit" slot 0 0].
+
+visibleWins : (ws : List _ | measure ws) -> List _ .
+visibleWins ws = case ws of
+    Nil -> Nil
+  | w :: rest -> if w.minimized then visibleWins rest else w :: visibleWins rest.
+
+hasWin : Int -> (ws : List _ | measure ws) -> Bool .
+hasWin wid ws = case ws of
+    Nil -> False
+  | w :: rest -> w.id == wid or hasWin wid rest.
+
+findSlot : Int -> (es : List _ | measure es) -> Option _ .
+findSlot wid es = case es of
+    Nil -> None
+  | e :: rest ->
+      (id, _, _, _, _) = e;
+      if id == wid then Some e else findSlot wid rest.
+
+slotUsed : Int -> (es : List _ | measure es) -> Bool .
+slotUsed s es = case es of
+    Nil -> False
+  | (_, slot, _, _, _) :: rest -> slot == s or slotUsed s rest.
+
+allocSlot : (rem : Int | measure rem) -> Int -> List _ -> List _ -> Int .
+allocSlot rem s kept acc =
+  if rem <= 0 then 1
+  else if slotUsed s kept or slotUsed s acc then allocSlot (rem - 1) (s + 1) kept acc
+  else s.
+
+winSlots : (es : List _ | measure es) -> List Int .
+winSlots es = case es of
+    Nil -> Nil
+  | (_, slot, _, _, _) :: rest -> slot :: winSlots rest.
+
+emitOrder : Int -> (slots : List Int | measure slots) -> List _ .
+emitOrder i slots = case slots of
+    Nil -> Nil
+  | s :: rest -> sentinel "layer:order" i s 0 :: emitOrder (i + 1) rest.
+
+dropClosed : List _ -> (prev : List _ | measure prev) -> (List _, List _) .
+dropClosed vis prev = case prev of
+    Nil -> (Nil, Nil)
+  | e :: rest ->
+      (wid, slot, _, _, _) = e;
+      (ops, kept) = dropClosed vis rest;
+      if hasWin wid vis then (ops, e :: kept)
+      else (sentinel "layer:clear" slot 0 0 :: ops, kept).
+
+syncWins : _ -> (vis : List _ | measure vis) -> List _ -> List _ -> (List _, List _) .
+syncWins h vis kept acc = case vis of
+    Nil -> (Nil, Nil)
+  | w :: rest ->
+      cKey = H.windowContentKey h w;
+      (ops1, entry) = case findSlot w.id kept of
+          Some (_, slot, px, py, pKey) ->
+            e = (w.id, slot, w.bounds.x, w.bounds.y, cKey);
+            if cKey == pKey then
+              if w.bounds.x == px and w.bounds.y == py then (Nil, e)
+              else ([sentinel "layer:move" slot (w.bounds.x - px) (w.bounds.y - py)], e)
+            else (wrapLayer slot (H.windowLayer h w), e)
+        | None ->
+            slot = allocSlot 8 1 kept acc;
+            (wrapLayer slot (H.windowLayer h w), (w.id, slot, w.bounds.x, w.bounds.y, cKey));
+      (opsRest, entriesRest) = syncWins h rest kept (entry :: acc);
+      (List.append ops1 opsRest, entry :: entriesRest).
+
+showLayered me target h pins cache =
+  (mode, prevBk, prevOv, prevWs, prevOrd) = cache;
+  if mode == 0 - 1 then (_ = show me target h pins; cache) else
+  vis = visibleWins h.windows;
+  if List.length vis > 8 then (_ = show me target h pins; initCache) else
+  bkKey = H.backdropKey h;
+  ovKey = H.overlayKey h "--:--" pins;
+  (ops, newWs, newOrd) = if mode == 0 then
+      bkOps = wrapLayer 0 (H.backdropLayers h);
+      (winOps, ws) = syncWins h vis Nil Nil;
+      ovOps = wrapLayer 9 (H.overlayLayers h "--:--" pins);
+      ord = 0 :: List.append (winSlots ws) [9];
+      ordOps = emitOrder 0 ord;
+      all = sentinel "layer:reset" 0 0 0 :: List.append bkOps (List.append winOps (List.append ovOps ordOps));
+      (all, ws, ord)
+    else
+      (clearOps, kept) = dropClosed vis prevWs;
+      bkOps = if prevBk == Some bkKey then Nil else wrapLayer 0 (H.backdropLayers h);
+      (winOps, ws) = syncWins h vis kept Nil;
+      ovOps = if prevOv == Some ovKey then Nil else wrapLayer 9 (H.overlayLayers h "--:--" pins);
+      ord = 0 :: List.append (winSlots ws) [9];
+      ordOps = if ord == prevOrd then Nil else emitOrder 0 ord;
+      all = List.append clearOps (List.append bkOps (List.append winOps (List.append ovOps ordOps)));
+      (all, ws, ord);
+  if mode == 1 and ops == Nil then (1, Some bkKey, Some ovKey, newWs, newOrd) else
+  case T.call me target (MV.Render Unit (Nil, (ops, 0 - 2), 0) 0 0) of
+      Ok (1, _) -> (1, Some bkKey, Some ovKey, newWs, newOrd)
+    | Ok (n, _) ->
+        if n == 0 - 3 then (_ = show me target h pins; (0 - 1, None, None, Nil, Nil))
+        else error "HUD refused {n}"
+    | Err why -> error why.
+
 choose i pairs h = case H.recentAt i pairs of
     None -> h
   | Some (id,text) -> H.restoreOrOpen id text h.
@@ -49,7 +155,7 @@ route pins event h = case event of
 
 turn pair =
   me = myself Unit;
-  ((reply,target,pins,h,ptr),policy) = A.tidy me pair;
+  ((reply,target,pins,h,ptr,cache),policy) = A.tidy me pair;
   (kind,a,b) = case S.poll me target of Ok raw -> raw | Err why -> error why;
   ((tag,key,value),next) = SI.adapt kind a b ptr;
   event = if tag == 4 and value == 1 then SI.decode key else SI.Key 0;
@@ -57,18 +163,18 @@ turn pair =
   _ = if idle then Sys.sleepUs 16000 else Unit;
   changed = if idle then H.onTick 16 h else route pins event h;
   fresh = H.clearCmds changed;
-  _ = if H.visualKey fresh == H.visualKey h then Unit else show me target fresh pins;
-  (event != SI.Key SI.closeBase,((reply,target,pins,fresh,next),policy)).
+  cache1 = if (idle or isFallback cache) and H.visualKey fresh == H.visualKey h then cache else showLayered me target fresh pins cache;
+  (event != SI.Key SI.closeBase,((reply,target,pins,fresh,next,cache1),policy)).
 
 worker reply target pins w h ptr self =
   me = T.me self;
   initial = H.init (L.layout w h);
   desktop = {initial | shortcutCount=List.length pins};
-  _ = show me target desktop pins;
+  cache = showLayered me target desktop pins initCache;
   _ = print "Spectre HUD ready";
   # The first frame is disposable too. Start with a fixed boundary so
   # its temporary scene cannot inflate the next collection threshold.
-  ((answer,_,_,_,_),_) = Sys.loop ((reply,target,pins,desktop,ptr),A.tidySmall) turn;
+  ((answer,_,_,_,_,_),_) = Sys.loop ((reply,target,pins,desktop,ptr,cache),A.tidySmall) turn;
   _ = send answer "closed";
   Unit.
 

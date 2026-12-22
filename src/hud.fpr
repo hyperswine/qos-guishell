@@ -710,26 +710,97 @@ render h clock shortcuts =
 
 # The indexed compositor uses the same painter order and logical positions
 # as hit testing. Only the perspective walker needs camera compensation.
-layers h clock shortcuts =
+backdropKey h = (h.layout, h.wallpaper).
+
+winHover wid hover = case hover of
+    L.HWinClose id -> if id == wid then hover else L.HNone
+  | L.HWinMax id -> if id == wid then hover else L.HNone
+  | L.HWinMin id -> if id == wid then hover else L.HNone
+  | L.HWinCtrl id _ -> if id == wid then hover else L.HNone
+  | L.HWinTab id _ -> if id == wid then hover else L.HNone
+  | L.HWinTabMore id -> if id == wid then hover else L.HNone
+  | other -> L.HNone.
+
+frameStamp (AW.Frame sid rev tree vals status) =
+  if rev > 0 then Ok (sid, rev) else Err (sid, tree, vals, status).
+frameStamp other = Ok (0, 0).
+
+windowContentKey h w = (
+  (h.layout, h.opaqueChrome, h.focused == w.id, isRevealed h w.id, h.closeGuard == w.id, winHover w.id h.hover),
+  (w.title, w.bounds.w, w.bounds.h, w.dirty, w.failed, w.status, w.ctrls, w.tabs, w.activeTab, frameStamp w.frame)
+).
+
+overlayHover hover = case hover of
+    L.HWinDrag _ -> L.HNone
+  | L.HWinResize _ -> L.HNone
+  | L.HWinBody _ -> L.HNone
+  | L.HWinMin _ -> L.HNone
+  | L.HWinMax _ -> L.HNone
+  | L.HWinClose _ -> L.HNone
+  | L.HWinCtrl _ _ -> L.HNone
+  | L.HWinTab _ _ -> L.HNone
+  | L.HWinTabMore _ -> L.HNone
+  | L.HOpen _ -> L.HNone
+  | other -> other.
+
+openSummary : Int -> (ws : List _ | measure ws) -> List _ .
+openSummary focused ws = case ws of
+    Nil -> Nil
+  | w :: rest -> (w.id, w.title, w.minimized, focused == w.id) :: openSummary focused rest.
+
+visibleBounds : (ws : List _ | measure ws) -> List _ .
+visibleBounds ws = case ws of
+    Nil -> Nil
+  | w :: rest -> if w.minimized then visibleBounds rest else w.bounds :: visibleBounds rest.
+
+overlayKey h clock shortcuts = (
+  (h.layout, clock, shortcuts, h.shortcutCount, h.opaqueChrome, h.autoHide, h.alwaysShowControls, h.prefUnsaved, h.peek),
+  (h.sysOpen, h.connOpen, h.connOnline, h.connLabel, h.connDetail, h.wallpaper, h.wallMenu, h.recents, overlayHover h.hover),
+  (openSummary h.focused h.windows,
+   (Fold.hidden h Fold.SystemBadge, Fold.hidden h Fold.Connections, Fold.hidden h Fold.Shortcuts, Fold.hidden h Fold.Recents, Fold.hidden h Fold.OpenBar),
+   if h.autoHide or Fold.raised h then Nil else visibleBounds h.windows)
+).
+
+backdropLayers h =
   l = h.layout;
   vp = (l.w, l.h);
   compact = L.hudCompact l;
   (baseEs, _) = S2.buildAtPos vp (wallpaperTree l h compact) 0 0 0;
   meshEs = if compact or h.wallpaper == WPlain then Nil else renderDustMesh vp l h 4;
+  List.append baseEs meshEs.
+
+windowLayerAt vp l h w d =
+  (es, slots) = S2.buildAtPos vp (windowTree l h w) w.bounds.x w.bounds.y d;
+  vals = case w.frame of AW.Frame sid rev tree vs st -> vs | other -> Nil;
+  winBase = if slots == Nil then es else List.append es (S2.dyns slots vals);
+  ctrlEs = renderWinCtrls vp l h w w.ctrls 0 (d + 10);
+  tabEs = renderWinTabs vp l h w (List.length w.ctrls) (List.length w.tabs) (d + 10);
+  List.append winBase (List.append ctrlEs tabEs).
+
+windowLayer h w =
+  l = h.layout;
+  windowLayerAt (l.w, l.h) l h w 40.
+
+overlayLayers h clock shortcuts =
+  l = h.layout;
+  vp = (l.w, l.h);
+  compact = L.hudCompact l;
   scEs = if compact or Fold.hidden h Fold.Shortcuts then Nil else renderShortcuts vp l h shortcuts 0 (L.hudPins l) 820;
   rcEs = if compact or Fold.hidden h Fold.Recents then Nil else renderRecents vp l h h.recents 820;
-  winEs = renderWindows vp l h h.windows 40;
   badgesEs = renderBadges vp l clock h 860;
   islandEs = if Fold.hidden h Fold.OpenBar then Nil else renderOpenIsland vp l h 900;
   barEs = if h.autoHide then List.concatMap (renderBar vp l h 920) Fold.parts else Nil;
   popEs = renderPopovers vp l h 940;
-  List.append baseEs
-    (List.append meshEs
-      (List.append winEs
-        (List.append scEs
-          (List.append rcEs
-            (List.append badgesEs
-              (List.append islandEs (List.append barEs popEs))))))).
+  List.append scEs
+    (List.append rcEs
+      (List.append badgesEs
+        (List.append islandEs (List.append barEs popEs)))).
+
+layers h clock shortcuts =
+  l = h.layout;
+  vp = (l.w, l.h);
+  winEs = renderWindows vp l h h.windows 40;
+  List.append (backdropLayers h) (List.append winEs (overlayLayers h clock shortcuts)).
 
 # A dark rim keeps the mint handle visible over light and dark apps.
 renderBar vp l h d part =
@@ -908,14 +979,7 @@ renderWindows vp l h ws d = case ws of
     Nil -> Nil
   | w :: rest ->
       if w.minimized then renderWindows vp l h rest d
-      else
-        (es, slots) = S2.buildAtPos vp (windowTree l h w) w.bounds.x w.bounds.y d;
-        vals = case w.frame of AW.Frame sid rev tree vs st -> vs | other -> Nil;
-        winBase = if slots == Nil then es else List.append es (S2.dyns slots vals);
-        ctrlEs = renderWinCtrls vp l h w w.ctrls 0 (d + 10);
-        tabEs = renderWinTabs vp l h w (List.length w.ctrls) (List.length w.tabs) (d + 10);
-        winAll = List.append winBase (List.append ctrlEs tabEs);
-        List.append winAll (renderWindows vp l h rest (d + 40)).
+      else List.append (windowLayerAt vp l h w d) (renderWindows vp l h rest (d + 40)).
 
 renderWinCtrls : _ -> _ -> _ -> _ -> (cs : List HudCtrl | measure cs) -> Int -> Int -> List _ .
 renderWinCtrls vp l h w cs i d = case cs of

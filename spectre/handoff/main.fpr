@@ -45,9 +45,9 @@ worker reply target clients pins dims ptr bytes self =
   (w,h) = dims;
   initial = H.init (L.layout w h);
   desktop = resume me clients {initial | shortcutCount=List.length pins} bytes;
-  _ = Boot.show me target desktop pins;
+  cache = Boot.showLayered me target desktop pins Boot.initCache;
   _ = print "Spectre windows ready";
-  ((answer,_,_,_,final,_,_),_) = Sys.loop ((reply,target,clients,pins,desktop,ptr,F.now Unit),A.tidySmall) Win.turn;
+  ((answer,_,_,_,final,_,_,_),_) = Sys.loop ((reply,target,clients,pins,desktop,ptr,F.now Unit,cache),A.tidySmall) Win.turn;
   # Only the launch command and updated recents survive the click.
   _ = send answer (if Win.game final.cmds then "terra:" + saveLayout final else "closed");
   Unit.
