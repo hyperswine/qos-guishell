@@ -74,3 +74,7 @@ cover dragging, resizing, maximizing, overlap opacity, auto-hide, hover
 and Ctrl targeting.
 An installed SDK predating the QOS legacy
 index cleanup may still log a missing `apps/index` at boot.
+
+## Scripting
+
+Scripts around this project (build, test, release and other tooling) are written in [Sol](https://github.com/hyperswine/fprisc), the scripting language of the FP-RISC toolchain, and run with `sol script.sol`. Write new scripts in Sol only: no new Bash or Python scripts.
